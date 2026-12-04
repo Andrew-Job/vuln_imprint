@@ -31,17 +31,15 @@ from pathlib import Path
 
 from elftools.elf.elffile import ELFFile
 
-from factory.disasm import disassemble
+from factory.disasm import disassemble, normalized_windows
 from factory.elf import ELF, UnsupportedBinary
 from factory.hashing import sha256_file
-from factory.patterns import Pattern
-from factory.pipeline import normalized_windows
+from factory.signature_identity import CVE_ID
 from tools.debian_corpus import CorpusError, Snapshot
 from tools.patch_map import function_ranges, map_patch
 
 # HTTPS only: no file:, ftp: or other handlers are installed.
 _OPENER = urllib.request.build_opener(urllib.request.HTTPSHandler())
-_CVE = re.compile(r'CVE-\d{4}-\d{4,}\Z')
 _PULL = re.compile(r'https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)\Z')
 _COMMIT = re.compile(
     r'https://github\.com/([\w.-]+)/([\w.-]+)/commit/([0-9a-f]{7,40})\Z')
@@ -116,7 +114,7 @@ def _reference_urls(cve: str) -> list[str]:
 
 def fix_diffs(cve: str) -> list[dict]:
     """Return upstream fix diffs for *cve* (OSV references, fetched via gh)."""
-    if not _CVE.fullmatch(cve):
+    if not CVE_ID.fullmatch(cve):
         raise ValueError('invalid CVE identifier')
     urls = _reference_urls(cve)
     found = []
@@ -211,10 +209,6 @@ def _regions(path: Path) -> list[tuple[int, bytes]]:
     return ELF(path).executable_ranges()
 
 
-def _hits(pattern: Pattern, regions) -> list[int]:
-    return pattern.search(regions)
-
-
 def _base_name(symbol: str) -> str:
     """``name.isra.0`` / ``name.cold`` are compiler clones of ``name``."""
     return symbol.split('.')[0]
@@ -272,34 +266,48 @@ def _best_counterpart(body: list, candidates: list[list]) -> list:
                          for i in stream], autojunk=False).ratio())
 
 
-def mine_library(affected: Path,
-                 fixed: list[Path],
-                 other_affected: list[Path],
-                 control_regions: list[tuple[int, bytes]],
-                 dbg: Path,
-                 diffs: list[dict],
-                 fixed_streams_for=None) -> dict:
-    """Mine candidate windows for one affected shared object.
-
-    ``fixed_streams_for(names)`` must return :func:`function_streams` output for
-    the fixed build. A window is only a candidate when it covers instructions
-    that differ between the affected function and its fixed counterpart; with
-    no counterpart the function yields nothing (fail closed).
-    """
-    if fixed_streams_for is None:
-        raise ValueError('fixed_streams_for is required to anchor windows')
-    mapping_functions, line_addresses, unmatched = {}, set(), set()
+def _patched_functions(dbg: Path, diffs: list[dict]):
+    """Functions, source-line addresses and unmatched files named by the fixes."""
+    functions, line_addresses, unmatched = {}, set(), set()
     for item in diffs:
         mapped = map_patch(dbg, item['diff'])
         line_addresses |= mapped.line_addresses
         unmatched |= set(mapped.unmatched_files)
-        for function in mapped.functions:
-            mapping_functions[function.start] = function
-    functions = sorted(mapping_functions.values(), key=lambda f: f.start)
+        functions.update({f.start: f for f in mapped.functions})
+    return sorted(functions.values(),
+                  key=lambda f: f.start), line_addresses, sorted(unmatched)
+
+
+def _changed_addresses(functions, decoded, fixed_streams):
+    """Addresses the fix changed, and functions with no fixed counterpart."""
+    changed: set[int] = set()
+    unanchored = []
+    for function in functions:
+        body = [i for i in decoded if function.start <= i.va < function.end]
+        counterparts = fixed_streams.get(_base_name(function.name))
+        if not body or not counterparts:
+            unanchored.append(function.name)
+            continue
+        changed |= changed_instruction_vas(
+            body, _best_counterpart(body, counterparts))
+    return changed, unanchored
+
+
+def mine_library(affected: Path, fixed: list[Path], other_affected: list[Path],
+                 control_regions: list[tuple[int, bytes]], dbg: Path,
+                 diffs: list[dict], fixed_streams_for) -> dict:
+    """Mine candidate windows for one affected shared object.
+
+    ``fixed_streams_for(names)`` returns :func:`function_streams` output for the
+    fixed build. A window is only a candidate when it covers instructions that
+    differ between the affected function and its fixed counterpart; a function
+    with no counterpart yields nothing.
+    """
+    functions, line_addresses, unmatched = _patched_functions(dbg, diffs)
     result = {
         'library': affected.name,
         'functions': [f.name for f in functions],
-        'unmatched_patch_files': sorted(unmatched),
+        'unmatched_patch_files': unmatched,
         'candidates': []
     }
     if not functions:
@@ -315,17 +323,9 @@ def mine_library(affected: Path,
         result['reason'] = f'cannot decode: {exc}'
         return result
     fixed_streams = fixed_streams_for({_base_name(f.name) for f in functions})
-    changed: set[int] = set()
-    unanchored = []
-    for function in functions:
-        body = [i for i in decoded if function.start <= i.va < function.end]
-        counterparts = fixed_streams.get(_base_name(function.name))
-        if not body or not counterparts:
-            unanchored.append(function.name)
-            continue
-        changed |= changed_instruction_vas(
-            body, _best_counterpart(body, counterparts))
-    result['unanchored_functions'] = unanchored
+    changed, result['unanchored_functions'] = _changed_addresses(
+        functions, decoded, fixed_streams)
+
     offsets = [i.file_offset for i in decoded]
     fixed_regions = [r for p in fixed for r in _regions(p)]
     other_regions = [_regions(p) for p in other_affected]
@@ -334,29 +334,34 @@ def mine_library(affected: Path,
         first = bisect_left(offsets, offset)
         window = decoded[first:first + count]
         anchored = sum(1 for i in window if i.va in changed)
-        if not anchored:
-            continue
-        overlap = sum(1 for i in window if i.va in line_addresses)
         key = pattern.to_hex()
-        if key in seen:
+        if not anchored or key in seen:
             continue
         seen.add(key)
-        if _hits(pattern, fixed_regions) or _hits(pattern, control_regions):
+        if pattern.search(fixed_regions) or pattern.search(control_regions):
             continue
         # A window that is not stable across the other affected builds is a
         # version artefact, not the pre-fix code of this release line.
-        stable = sum(1 for regions in other_regions if _hits(pattern, regions))
+        stable = sum(1 for regions in other_regions if pattern.search(regions))
         if stable != len(other_regions):
             continue
         result['candidates'].append({
-            'hex': key,
-            'length': len(pattern.data),
-            'fixed_bytes': pattern.fixed,
-            'file_offset': offset,
-            'va': window[0].va,
-            'changed_instructions': anchored,
-            'changed_line_instructions': overlap,
-            'other_affected_hits': stable,
+            'hex':
+                key,
+            'length':
+                len(pattern.data),
+            'fixed_bytes':
+                pattern.fixed,
+            'file_offset':
+                offset,
+            'va':
+                window[0].va,
+            'changed_instructions':
+                anchored,
+            'changed_line_instructions':
+                sum(1 for i in window if i.va in line_addresses),
+            'other_affected_hits':
+                stable,
         })
     # Source-line overlap ranks first: instruction diffs between two builds
     # cascade through register allocation, so a *higher* count of differing

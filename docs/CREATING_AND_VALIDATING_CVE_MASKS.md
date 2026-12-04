@@ -26,12 +26,9 @@ Extract them without modifying their machine code (`dpkg-deb -x` for `.deb`,
 `rpm2cpio | cpio` for `.rpm`, `unzip` for wheels). Confirm their ELF type and
 record their package origin, SHA-256 and exact build configuration.
 
-For Debian components, `tools.debian_corpus` downloads package files from the
-immutable [snapshot.debian.org](https://snapshot.debian.org) archive, verifies
-each against the archive's SHA-1 file name, records its SHA-256 and unpacks it
-with bounded, link-free extraction. The matching `-dbgsym` package supplies
-function bounds and DWARF line tables for the same build ID. The
-[candidate miner](#3a-propose-candidates-with-toolsmask_miner) uses both.
+For Debian components, `tools.debian_corpus` downloads hash-verified packages
+and their `-dbgsym` symbols from [snapshot.debian.org](https://snapshot.debian.org);
+the [candidate miner](#3a-propose-candidates-with-toolsmask_miner) uses them.
 
 **B — Source-built binaries.** Check out affected and fully fixed revisions
 into separate clean directories. Use the component's normal build procedure
@@ -144,28 +141,14 @@ python -m tools.mask_miner --job work/jobs/CVE-YYYY-NNNN.json \
   --cache work/cache --output work/out/CVE-YYYY-NNNN.json
 ```
 
-The command needs network access to `snapshot.debian.org`, `api.osv.dev` and
-`api.github.com`, an authenticated GitHub CLI (`gh`) and GNU binutils. Fix
-references come from OSV and, when OSV has no record, from the CVE.org record.
-The miner then:
-
-1. downloads the upstream fix diff and names the patched functions from its
-   hunk headers;
-2. resolves those functions in the affected build through the `-dbgsym` symbol
-   table and DWARF line table, and aligns each with its counterpart in the
-   fixed build;
-3. cuts instruction-aligned masked windows inside those functions and keeps
-   only windows that cover instructions the fix changed, match `affected` and
-   every `other_affected` build, and match no fixed build and no unrelated
-   Debian library (about fifty libraries from other source packages);
-4. ranks candidates by overlap with the patched source lines.
-
-The report lists, per library, the patched functions, `unanchored_functions`
-(no counterpart in the fixed build, so no candidates), and candidates with
-`hex`, `va`, `file_offset`, `changed_line_instructions`, `changed_instructions`
-and `other_affected_hits`. A library without a fixed counterpart and
-`-dbgsym` for both builds yields no candidates; use route B or localize the
-code manually instead.
+It needs network access, an authenticated GitHub CLI (`gh`) and GNU binutils.
+The miner downloads the upstream fix, locates the patched functions in the
+affected build and returns windows that cover code the fix changed, match every
+affected build and match no fixed build and no unrelated Debian library. The
+report lists each candidate's `hex`, `va`, `file_offset` and
+`changed_line_instructions` (overlap with the patched source lines; higher is
+better). A library without debug symbols for both builds yields no candidates;
+use route B or localize the code manually.
 
 **Review every candidate against the upstream hunk.** Accept a window when its
 decoded instructions contain the operation the patch removes or replaces: a
@@ -173,8 +156,7 @@ constant (`sizeof(xaddr.sa)` compiled as `mov dword ptr [rsp+...], 0x10`), a
 width or sign conversion, the order of two calls, or the code directly before
 a missing comparison. A window that differs from the fixed build only through
 register allocation or code layout does not characterize the vulnerability;
-choose another window or another CVE. Mining separates the supplied builds;
-the review decides whether the window is the vulnerable computation.
+choose another window or another CVE.
 
 ## 4. Screen the masks on real ELF controls
 

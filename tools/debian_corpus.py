@@ -11,8 +11,12 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import re
+import shutil
 import tarfile
+import tempfile
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -22,6 +26,10 @@ from factory.hashing import sha256_file
 SNAPSHOT = 'https://snapshot.debian.org'
 MAX_DEB_BYTES = 256 * 1024 * 1024
 MAX_MEMBER_BYTES = 512 * 1024 * 1024
+# A source package's version list grows with every upload, so a cached
+# copy is only trusted for a day. Per-version listings and package files
+# are immutable and never expire.
+LISTING_MAX_AGE = 24 * 60 * 60
 _NAME = re.compile(r'[a-z0-9][a-z0-9+.-]*\Z')
 _VERSION = re.compile(r'[A-Za-z0-9.+~:-]+\Z')
 
@@ -34,6 +42,21 @@ def _sha1(data: bytes) -> str:
 
 # HTTPS only: no file:, ftp: or other handlers are installed.
 _OPENER = urllib.request.build_opener(urllib.request.HTTPSHandler())
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    """Publish *data* at *path* so readers never observe a partial file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, name = tempfile.mkstemp(dir=path.parent, prefix='.tmp-')
+    try:
+        with os.fdopen(handle, 'wb') as output:
+            output.write(data)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
 
 
 class CorpusError(RuntimeError):
@@ -178,21 +201,25 @@ class Snapshot:
             raise CorpusError(f'{url}: response exceeds {limit} bytes')
         return data
 
-    def _json(self, path: str) -> dict:
+    def _json(self, path: str, max_age: float | None = None) -> dict:
         cached = self.cache / 'api' / (
             hashlib.sha256(path.encode()).hexdigest() + '.json')
-        if cached.is_file():
-            return json.loads(cached.read_text())
+        if cached.is_file() and (max_age is None or time.time() -
+                                 cached.stat().st_mtime < max_age):
+            try:
+                return json.loads(cached.read_text())
+            except ValueError:
+                pass  # damaged entry: fetch it again
         data = json.loads(self._fetch(SNAPSHOT + path, 32 << 20))
-        cached.parent.mkdir(parents=True, exist_ok=True)
-        cached.write_text(json.dumps(data))
+        _atomic_write(cached, json.dumps(data).encode())
         return data
 
     def versions(self, source: str) -> list[str]:
         if not _NAME.fullmatch(source):
             raise ValueError('invalid source package name')
         found = [
-            r['version'] for r in self._json(f'/mr/package/{source}/')['result']
+            r['version'] for r in self._json(f'/mr/package/{source}/',
+                                             LISTING_MAX_AGE)['result']
         ]
         found.sort(key=_VersionKey)
         return found
@@ -227,18 +254,73 @@ class Snapshot:
         blob = self._fetch(f'{SNAPSHOT}/file/{digest}', MAX_DEB_BYTES)
         if _sha1(blob) != digest:
             raise CorpusError(f'{binary} {version}: SHA-1 mismatch')
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(blob)
+        _atomic_write(path, blob)
         return path
 
     def unpack(self, binary: str, version: str, arch: str = 'amd64') -> Path:
-        """Return a cached directory holding the extracted package files."""
+        """Return a directory holding exactly the files of the package.
+
+        The tree is trusted only while its recorded manifest (package digest,
+        file set, sizes and SHA-256 values) still matches the disk; otherwise it
+        is rebuilt in a staging directory and swapped in atomically.
+        """
         deb = self.deb(binary, version, arch)
         target = self.cache / 'trees' / deb.stem
-        if not (target / '.complete').is_file():
-            extract_deb(deb, target)
-            (target / '.complete').write_text(sha256_file(deb) + '\n')
+        digest = sha256_file(deb)
+        if _tree_matches(target, digest):
+            return target
+        staging_root = self.cache / 'trees'
+        staging_root.mkdir(parents=True, exist_ok=True)
+        staging = Path(tempfile.mkdtemp(dir=staging_root, prefix='.tmp-'))
+        try:
+            extract_deb(deb, staging)
+            _write_manifest(staging, digest)
+            if target.exists():
+                shutil.rmtree(target)
+            os.replace(staging, target)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
         return target
+
+
+_MANIFEST = '.complete'
+
+
+def _tree_files(root: Path) -> dict[str, int]:
+    return {
+        str(p.relative_to(root)): p.stat().st_size
+        for p in sorted(root.rglob('*'))
+        if p.is_file() and p.name != _MANIFEST
+    }
+
+
+def _write_manifest(root: Path, deb_sha256: str) -> None:
+    files = {
+        name: {
+            'size': size,
+            'sha256': sha256_file(root / name)
+        } for name, size in _tree_files(root).items()
+    }
+    (root / _MANIFEST).write_text(
+        json.dumps({
+            'deb_sha256': deb_sha256,
+            'files': files
+        }, sort_keys=True))
+
+
+def _tree_matches(root: Path, deb_sha256: str) -> bool:
+    try:
+        manifest = json.loads((root / _MANIFEST).read_text())
+        files = _tree_files(root)
+        if (manifest['deb_sha256'] != deb_sha256 or
+                set(manifest['files']) != set(files)):
+            return False
+        return all(
+            files[name] == meta['size'] and sha256_file(root /
+                                                        name) == meta['sha256']
+            for name, meta in manifest['files'].items())
+    except (OSError, ValueError, KeyError, TypeError):
+        return False
 
 
 class _VersionKey:

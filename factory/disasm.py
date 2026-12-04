@@ -14,7 +14,7 @@ from capstone import (CS_ARCH_X86, CS_GRP_CALL, CS_GRP_JUMP, CS_MODE_64, Cs,
 from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_REG_RIP
 
 from .elf import ELF, UnsupportedBinary
-from .patterns import Pattern
+from .patterns import MIN_FIXED_BYTES, MIN_PATTERN_BYTES, Pattern
 
 
 @dataclass(frozen=True)
@@ -24,7 +24,6 @@ class Instruction:
     file_offset: int
     raw: bytes
     normalized: Pattern
-    text: str
 
 
 def _clear_field(mask: bytearray, offset: int, size: int) -> bool:
@@ -146,10 +145,8 @@ def _decode(elf: ELF, relocs, scopes, max_instructions: int):
                     normalized = mask_instruction(decoded, entries[lo:hi])
                     if normalized is not None and key not in seen:
                         output.append(
-                            Instruction(
-                                name, decoded.address, insn_offset,
-                                bytes(decoded.bytes), normalized,
-                                f'{decoded.mnemonic} {decoded.op_str}'.strip()))
+                            Instruction(name, decoded.address, insn_offset,
+                                        bytes(decoded.bytes), normalized))
                         seen.add(key)
                         if len(output) >= max_instructions:
                             return sorted(output,
@@ -160,3 +157,42 @@ def _decode(elf: ELF, relocs, scopes, max_instructions: int):
                 if cursor == before or cursor < len(block):
                     cursor += 1
     return sorted(output, key=lambda ins: ins.file_offset)
+
+
+def normalized_windows(instructions,
+                       min_instructions=6,
+                       max_instructions=15,
+                       min_bytes=MIN_PATTERN_BYTES,
+                       max_bytes=96,
+                       min_fixed=MIN_FIXED_BYTES):
+    """Extract contiguous instruction-aligned masked windows.
+
+    No candidate is fabricated by replacing unknown instruction bytes with
+    wildcards. Only decoded relative fields and supported relocations vary.
+    """
+    seen = set()
+    for start, first in enumerate(instructions):
+        buf, mask = bytearray(), bytearray()
+        last_end = first.file_offset
+        for j in range(start, min(len(instructions), start + max_instructions)):
+            ins = instructions[j]
+            if ins.section != first.section or ins.file_offset != last_end:
+                break
+            if len(buf) + len(ins.raw) > max_bytes:
+                break
+            buf.extend(ins.raw)
+            mask.extend(ins.normalized.mask)
+            last_end += len(ins.raw)
+            n = j - start + 1
+            if n < min_instructions or len(buf) < min_bytes:
+                continue
+            if mask.count(255) < min_fixed or mask.count(255) < .70 * len(mask):
+                continue
+            pat = Pattern(bytes(buf), bytes(mask))
+            atom = pat.atom()[1]
+            if len(atom) < 6:
+                continue
+            if pat.to_hex() in seen:
+                continue
+            seen.add(pat.to_hex())
+            yield pat, first.file_offset, n

@@ -9,7 +9,7 @@ and translate findings to original file offsets. Scanning does not execute
 or emulate the target.
 
 ```text
-Factory (Python): source provenance, builds, Debian binary pairs, disassembly, pattern validation
+Factory (Python): Debian binary pairs, patch mapping, disassembly, mask mining
       |
       v
 signatures/CVE-*/: research.json or pack.json + rules-exec.yar
@@ -64,7 +64,7 @@ reported `cve_count` counts unique CVEs, not patterns or records. The ELF
 implementation preserves Linux pathname bytes in `file_bytes_hex` alongside
 the display-oriented `file` value. Errors and truncated results are explicit.
 
-## CVE records, evidence and release assembly
+## CVE records and release assembly
 
 A CVE may own zero or more independent records, each with a canonical
 `record_sha256`, platform profile, alternative machine patterns and channel
@@ -72,13 +72,11 @@ A CVE may own zero or more independent records, each with a canonical
 separately owned record. Channel selection determines database inclusion,
 **not** detection confidence.
 
-Factory records source/compiler provenance, derives candidate windows from
-affected/fixed binary pairs (`tools.mask_miner`) and checks proposed patterns
-against YARA-X. `production_db review` validates independently collected
-per-record evidence; it does not generate a database. `production_db assemble`
-is the release database builder and reads records from the Git source tree.
-Factory research snapshots are experimental artifacts, not distributable
-production databases.
+The Factory derives candidate windows from affected/fixed binary pairs
+(`tools.mask_miner`) and screens masks on real ELF controls
+(`tools.binary_samples`). `production_db assemble` is the release database
+builder and reads records from the Git source tree; Factory output is research
+input, not a distributable database.
 
 Each release couples the native Scanner and a compiled production database.
 Build/test jobs and publication jobs have separate privileges; release

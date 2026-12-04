@@ -6,10 +6,16 @@ import hashlib
 import json
 import re
 
-_CVE = re.compile(r"CVE-\d{4}-\d{4,}\Z")
-_RECORD = re.compile(r"VI_[A-F0-9]{24}\Z")
+CVE_ID = re.compile(r"CVE-\d{4}-\d{4,}\Z")
+RECORD_ID = re.compile(r"VI_[A-F0-9]{24}\Z")
 CHANNELS = frozenset({"test", "production"})
-SUPPORTED_PLATFORM = ("linux", "ELF", "x86-64", 64, "sysv")
+PLATFORM = {
+    "os": "linux",
+    "format": "ELF",
+    "arch": "x86-64",
+    "bits": 64,
+    "abi": "sysv"
+}
 PACK_KEYS = frozenset({"schema_version", "cve", "records", "notes"})
 RECORD_KEYS = frozenset({
     "record_id",
@@ -24,13 +30,20 @@ RECORD_KEYS = frozenset({
 })
 
 
+def is_supported_platform(platform: object) -> bool:
+    """True only for the one platform profile the Scanner implements."""
+    # ``64.0 == 64`` in Python, so the integer type is checked explicitly.
+    return (isinstance(platform, dict) and platform == PLATFORM and
+            type(platform["bits"]) is int)
+
+
 def new_record_id(cve: str, record_key: str = "default") -> str:
     """Return a stable CVE-owned record ID.
 
     The default key produces a stable identifier for the primary record.
     Additional records must use a stable, non-empty record_key.
     """
-    if not isinstance(cve, str) or not _CVE.fullmatch(cve):
+    if not isinstance(cve, str) or not CVE_ID.fullmatch(cve):
         raise ValueError("invalid CVE identifier")
     if (not isinstance(record_key, str) or not record_key or
             len(record_key) > 128 or
@@ -44,14 +57,14 @@ def new_record_id(cve: str, record_key: str = "default") -> str:
 
 def record_identity(cve: str, record: dict) -> tuple[str, str]:
     """Validate a record and return its unique ID and owning CVE."""
-    if not isinstance(cve, str) or not _CVE.fullmatch(cve):
+    if not isinstance(cve, str) or not CVE_ID.fullmatch(cve):
         raise ValueError("invalid CVE identifier")
     if not isinstance(record, dict):
         raise ValueError("database record must be an object")
     if set(record) - RECORD_KEYS:
         raise ValueError("database record contains unsupported fields")
     record_id = record.get("record_id")
-    if not isinstance(record_id, str) or not _RECORD.fullmatch(record_id):
+    if not isinstance(record_id, str) or not RECORD_ID.fullmatch(record_id):
         raise ValueError("database record requires a stable VI_ record_id")
     if record.get("channel") not in CHANNELS:
         raise ValueError("database record channel must be test or production")
@@ -61,7 +74,7 @@ def record_identity(cve: str, record: dict) -> tuple[str, str]:
 def cve_pack_records(pack: dict) -> list[dict]:
     """Validate the CVE-level envelope and return its database records."""
     cve = pack.get("cve") if isinstance(pack, dict) else None
-    if not isinstance(cve, str) or not _CVE.fullmatch(cve):
+    if not isinstance(cve, str) or not CVE_ID.fullmatch(cve):
         raise ValueError("invalid CVE pack identifier")
     if set(pack) - PACK_KEYS:
         raise ValueError("CVE pack contains unsupported fields")

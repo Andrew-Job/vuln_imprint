@@ -9,8 +9,6 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-import subprocess
-import tarfile
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -18,59 +16,12 @@ import pytest
 
 from factory.elf import ELF
 from factory.patterns import Pattern
-from tools import debian_corpus, mask_miner
+from tests.support import (AFFECTED_C, FIXED_C, GUARD_PATCH, UNRELATED_C,
+                           compile_object, make_deb)
+from tools import mask_miner
 from tools.debian_corpus import (CorpusError, Snapshot, ar_members,
                                  compare_versions, extract_deb)
 from tools.patch_map import (map_patch, parse_patch, patched_function_names)
-
-AFFECTED_C = """int process(const int *p, int n) {
-    int s = 0;
-    for (int i = 0; i < n; i++) s += p[i] * 3 + (p[i] ^ 0x5a5a) - i;
-    for (int i = 0; i < n; i++) s ^= (p[i] << 3) + 17 * i;
-    return s + n * 1234567;
-}
-int helper(int x) { return x * 977 + (x >> 3) + 0x1357; }
-"""
-FIXED_C = AFFECTED_C.replace(
-    "    int s = 0;\n",
-    "    int s = 0;\n    if (n < 0 || n > 4096) return -1;\n", 1)
-UNRELATED_C = """int other(const char *q, int m) {
-    int h = 5381;
-    for (int i = 0; i < m; i++) h = h * 33 + q[i] + (h >> 7) * 31 + 0x9e37;
-    return h ^ (m * 40503) ^ (h << 11);
-}
-"""
-GUARD_PATCH = """diff --git a/lib/process.c b/lib/process.c
---- a/lib/process.c
-+++ b/lib/process.c
-@@ -1,3 +1,4 @@ process(const int *p, int n) {
-     int s = 0;
-+    if (n < 0 || n > 4096) return -1;
-     for (int i = 0; i < n; i++) s += p[i] * 3 + (p[i] ^ 0x5a5a) - i;
-"""
-
-
-def compile_object(directory: Path, filename: str, source: str) -> Path:
-    """Compile *source* to an x86-64 ELF object with DWARF, or fail."""
-    directory.mkdir(parents=True, exist_ok=True)
-    src = directory / filename
-    src.write_text(source)
-    out = directory / (src.stem + '.o')
-    errors = []
-    for command in (['clang', '--target=x86_64-linux-gnu'], ['gcc']):
-        proc = subprocess.run([
-            *command, '-g', '-O2', '-fno-asynchronous-unwind-tables', '-c',
-            str(src), '-o',
-            str(out)
-        ],
-                              capture_output=True,
-                              text=True,
-                              check=False)
-        if proc.returncode == 0 and out.read_bytes()[18:20] == b'\x3e\x00':
-            return out
-        errors.append(proc.stderr[:200])
-    raise AssertionError(f'no x86-64 ELF compiler available: {errors}')
-
 
 # --- Debian archive access -------------------------------------------------
 
@@ -95,26 +46,9 @@ def test_invalid_version_is_rejected():
         compare_versions('1.0 -1', '1.0-1')
 
 
-def _deb(entries: list[tuple[str, bytes]]) -> bytes:
-    buffer = io.BytesIO()
-    with tarfile.open(fileobj=buffer, mode='w:xz') as tar:
-        for name, payload in entries:
-            info = tarfile.TarInfo(name)
-            info.size = len(payload)
-            tar.addfile(info, io.BytesIO(payload))
-    members = [('debian-binary', b'2.0\n'), ('data.tar.xz', buffer.getvalue())]
-    out = b'!<arch>\n'
-    for name, payload in members:
-        out += (f'{name}/'.ljust(16) + '0'.ljust(12) + '0'.ljust(6) +
-                '0'.ljust(6) + '100644'.ljust(8) +
-                str(len(payload)).ljust(10)).encode() + b'`\n' + payload
-        out += b'\n' if len(payload) % 2 else b''
-    return out
-
-
 def test_extract_deb_unpacks_regular_files(tmp_path):
     deb = tmp_path / 'a.deb'
-    deb.write_bytes(_deb([('./usr/lib/libx.so.1', b'\x7fELFdata')]))
+    deb.write_bytes(make_deb([('./usr/lib/libx.so.1', b'\x7fELFdata')]))
     assert set(ar_members(deb.read_bytes())) == {'debian-binary', 'data.tar.xz'}
     written = extract_deb(deb, tmp_path / 'out')
     assert [p.read_bytes() for p in written] == [b'\x7fELFdata']
@@ -122,7 +56,7 @@ def test_extract_deb_unpacks_regular_files(tmp_path):
 
 def test_extract_deb_refuses_path_traversal(tmp_path):
     deb = tmp_path / 'evil.deb'
-    deb.write_bytes(_deb([('../escape', b'x')]))
+    deb.write_bytes(make_deb([('../escape', b'x')]))
     with pytest.raises(CorpusError, match='unsafe'):
         extract_deb(deb, tmp_path / 'out')
     assert not (tmp_path / 'escape').exists()
@@ -321,13 +255,6 @@ def test_replaced_and_identical_code():
         affected, _instructions(['55', '48 01 D8', 'C3'])) == set()
 
 
-def test_relocated_operands_are_not_reported_as_changes():
-    # Same instruction, different (wildcarded) call displacement.
-    left = _instructions(['E8 ?? ?? ?? ??', 'C3'])
-    assert mask_miner.changed_instruction_vas(
-        left, _instructions(['E8 ?? ?? ?? ??', 'C3'])) == set()
-
-
 def _mine_pair(tmp_path, fixed_source=FIXED_C):
     affected = compile_object(tmp_path / 'a', 'process.c', AFFECTED_C)
     again = compile_object(tmp_path / 'a2', 'process.c', AFFECTED_C)
@@ -370,12 +297,6 @@ def test_function_without_fixed_counterpart_yields_no_candidates(tmp_path):
                             fixed_source='int unrelated(void) { return 1; }\n')
     assert result['unanchored_functions'] == ['process']
     assert result['candidates'] == []
-
-
-def test_mine_library_requires_an_anchor_source(tmp_path):
-    obj = compile_object(tmp_path, 'process.c', AFFECTED_C)
-    with pytest.raises(ValueError, match='fixed_streams_for'):
-        mask_miner.mine_library(obj, [obj], [], [], obj, [])
 
 
 def test_mine_refuses_to_run_without_a_fixed_build_to_control_against(

@@ -10,14 +10,12 @@ import sys
 import tarfile
 from pathlib import Path
 
-from tools.production_db import ReleaseRejected, sha256, verify_release
+from factory.signature_identity import CVE_ID, RECORD_ID
+from factory.hashing import sha256_file
+from tools.production_db import HASH, PROFILE_ID, ReleaseRejected, verify_release
 
-_CVE = re.compile(r"CVE-\d{4}-\d{4,}\Z")
-_RECORD = re.compile(r"VI_[A-F0-9]{24}\Z")
-_SHA256 = re.compile(r"[a-f0-9]{64}\Z")
 _COMMIT = re.compile(r"[a-f0-9]{40}\Z")
 _TAG = re.compile(r"v\d+\.\d+\.\d+\Z")
-_PROFILE = "linux-elf64-x86_64-sysv"
 _PRODUCT_ASSET = "vulnimprint-linux-x86_64.tar.gz"
 _RELEASE_ASSETS = {_PRODUCT_ASSET, "SBOM.spdx.json"}
 _DB_PREFIX = "vulnimprint/share/vulnimprint/db/"
@@ -52,9 +50,9 @@ def _validate_entries(index: dict) -> list[dict]:
         if not isinstance(entry, dict):
             raise ReleaseRejected("malformed database record entry")
         cve, record_id = entry.get("cve"), entry.get("record_id")
-        if (not isinstance(cve, str) or not _CVE.fullmatch(cve) or
+        if (not isinstance(cve, str) or not CVE_ID.fullmatch(cve) or
                 not isinstance(record_id, str) or
-                not _RECORD.fullmatch(record_id) or
+                not RECORD_ID.fullmatch(record_id) or
                 entry.get("channel") != "production"):
             raise ReleaseRejected("invalid production CVE/record identity")
         if record_id in seen_ids:
@@ -71,7 +69,7 @@ def _validate_entries(index: dict) -> list[dict]:
             raise ReleaseRejected("invalid production record pattern count")
         for field in ("record_sha256", "pack_sha256", "rules_sha256"):
             digest = entry.get(field)
-            if not isinstance(digest, str) or not _SHA256.fullmatch(digest):
+            if not isinstance(digest, str) or not HASH.fullmatch(digest):
                 raise ReleaseRejected(
                     "production record lacks source provenance")
             record[field] = digest
@@ -96,7 +94,7 @@ def _validate_statement(rows: object, cve_count: object,
             raise ReleaseRejected("malformed release CVE entry")
         cve = row["cve"]
         if not isinstance(cve,
-                          str) or not _CVE.fullmatch(cve) or cve in seen_cves:
+                          str) or not CVE_ID.fullmatch(cve) or cve in seen_cves:
             raise ReleaseRejected("invalid or duplicate release CVE")
         seen_cves.add(cve)
         records = row["records"]
@@ -112,13 +110,13 @@ def _validate_statement(rows: object, cve_count: object,
                 raise ReleaseRejected("malformed signed production record")
             record_id = record["record_id"]
             if (not isinstance(record_id, str) or
-                    not _RECORD.fullmatch(record_id) or
+                    not RECORD_ID.fullmatch(record_id) or
                     record_id in seen_records or
                     record["channel"] != "production" or
                     type(record["pattern_count"]) is not int or
                     record["pattern_count"] < 1 or
                     any(not isinstance(record[field], str) or
-                        not _SHA256.fullmatch(record[field])
+                        not HASH.fullmatch(record[field])
                         for field in ("record_sha256", "pack_sha256",
                                       "rules_sha256"))):
                 raise ReleaseRejected(
@@ -154,7 +152,7 @@ def make_contents(database: Path, tag: str, source_commit: str,
                 asset.is_symlink() or asset.name.startswith(".") or
                 "/" in asset.name or asset.stat().st_size == 0):
             raise ReleaseRejected("invalid or duplicate release asset")
-        named_assets[asset.name] = sha256(asset)
+        named_assets[asset.name] = sha256_file(asset)
     if set(named_assets) != _RELEASE_ASSETS:
         raise ReleaseRejected("missing or unexpected release asset")
     return {
@@ -162,9 +160,9 @@ def make_contents(database: Path, tag: str, source_commit: str,
         "product": "VulnImprint",
         "release_tag": tag,
         "source_commit": source_commit,
-        "platform_profile": _PROFILE,
-        "database_index_sha256": sha256(database / "index.json"),
-        "database_manifest_sha256": sha256(database / "manifest.json"),
+        "platform_profile": PROFILE_ID,
+        "database_index_sha256": sha256_file(database / "index.json"),
+        "database_manifest_sha256": sha256_file(database / "manifest.json"),
         "cve_count": index["cve_count"],
         "record_count": index["record_count"],
         "cves": _validate_entries(index),
@@ -177,14 +175,14 @@ def verify_contents(contents: Path, assets_dir: Path) -> dict:
     if statement.get("schema_version") != 2:
         raise ReleaseRejected("unsupported release-contents schema")
     if (statement.get("product") != "VulnImprint" or
-            statement.get("platform_profile") != _PROFILE or
+            statement.get("platform_profile") != PROFILE_ID or
             not isinstance(statement.get("release_tag"), str) or
             not _TAG.fullmatch(statement["release_tag"]) or
             not isinstance(statement.get("source_commit"), str) or
             not _COMMIT.fullmatch(statement["source_commit"])):
         raise ReleaseRejected("invalid release identity")
     for field in ("database_index_sha256", "database_manifest_sha256"):
-        if not isinstance(statement.get(field), str) or not _SHA256.fullmatch(
+        if not isinstance(statement.get(field), str) or not HASH.fullmatch(
                 statement[field]):
             raise ReleaseRejected("invalid database binding")
     entries = _validate_statement(statement.get("cves"),
@@ -197,10 +195,10 @@ def verify_contents(contents: Path, assets_dir: Path) -> dict:
         if (not isinstance(name, str) or
                 not re.fullmatch(r"[A-Za-z0-9_.-]+", name) or
                 name.startswith(".") or not isinstance(expected, str) or
-                not _SHA256.fullmatch(expected)):
+                not HASH.fullmatch(expected)):
             raise ReleaseRejected("invalid signed artifact entry")
         asset = assets_dir / name
-        if not asset.is_file() or asset.is_symlink() or sha256(
+        if not asset.is_file() or asset.is_symlink() or sha256_file(
                 asset) != expected:
             raise ReleaseRejected(f"release artifact digest mismatch: {name}")
 
@@ -254,7 +252,7 @@ def verify_contents(contents: Path, assets_dir: Path) -> dict:
     if not isinstance(digests, dict) or set(digests) != expected_names:
         raise ReleaseRejected("invalid embedded database manifest")
     for name, expected in digests.items():
-        if not isinstance(expected, str) or not _SHA256.fullmatch(expected):
+        if not isinstance(expected, str) or not HASH.fullmatch(expected):
             raise ReleaseRejected("invalid database digest")
         if digest(contained[name]) != expected:
             raise ReleaseRejected("embedded database digest mismatch")

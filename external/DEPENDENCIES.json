@@ -30,6 +30,5 @@
     "platform": "linux_amd64",
     "repository": "anchore/syft",
     "verification": "github_immutable_release_attestation"
-  },
-  "maturin_version": "1.16.0"
+  }
 }

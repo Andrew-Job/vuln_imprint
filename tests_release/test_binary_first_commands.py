@@ -4,18 +4,13 @@ These fixtures check the tool contract only; they are not CVE ground truth.
 """
 import hashlib
 import json
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-import pytest
-
 from tools.production_db import validate_source_pack
 
 
-@pytest.mark.skipif(not shutil.which('gcc') or not shutil.which('readelf'),
-                    reason='requires gcc and GNU readelf')
 def test_binary_samples_then_manual_pack(tmp_path):
     repo = Path(__file__).resolve().parents[1]
     cve = 'CVE-2099-10001'

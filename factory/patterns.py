@@ -4,9 +4,17 @@ Do not use this as a replacement for the YARA-X production runtime. It verifies
 our emitted subset without requiring network access or third-party packages.
 """
 from __future__ import annotations
+import re
 from dataclasses import dataclass
 from functools import cached_property
 from typing import Sequence
+
+# One hex token per byte ("4F" or "??"), separated by whitespace.
+HEX_PATTERN = re.compile(
+    r"(?:[0-9A-Fa-f]{2}|\?\?)(?:\s+(?:[0-9A-Fa-f]{2}|\?\?))*\Z")
+# A production mask must be long enough and mostly fixed to be specific.
+MIN_PATTERN_BYTES = 28
+MIN_FIXED_BYTES = 24
 
 
 @dataclass(frozen=True)

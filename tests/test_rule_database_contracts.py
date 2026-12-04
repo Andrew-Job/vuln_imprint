@@ -1,10 +1,7 @@
 """Safety and CVE-owned source-aggregation contracts."""
 
-import json
-
 import pytest
 
-from factory.database import load_included_packs, merge_packs
 from factory.signature_identity import new_record_id
 from factory.yara_engine import source_from_packs
 
@@ -47,6 +44,9 @@ def test_rule_aggregation_is_deterministic_and_preserves_cve_ownership():
     assert 'cve = "CVE-2025-10001"' in merged
     assert 'cve = "CVE-2026-20002"' in merged
     assert "cves =" not in merged
+    # Matching is by pattern alone: no offset or ELF-header conditions.
+    assert "{ 48 83 EC 28 }" in merged
+    assert "uint32(" not in merged and 'import "elf"' not in merged
 
 
 @pytest.mark.parametrize("mutation", [
@@ -69,29 +69,3 @@ def test_duplicate_record_identifiers_are_rejected():
     with pytest.raises(ValueError,
                        match="duplicate database record identifier"):
         source_from_packs([pack, pack])
-
-
-def test_index_read_only_access_to_snapshot_with_cve_binding(tmp_path):
-    case = tmp_path / "CVE-2025-12345"
-    case.mkdir()
-    pack = _pack("CVE-2025-12345")
-    (case / "pack.json").write_text(json.dumps(pack))
-    (case / "rules-exec.yar").write_text(source_from_packs([pack]))
-    db = tmp_path / "db"
-    merge_packs([case], db, channel="test")
-    assert load_included_packs(db) == [pack]
-
-    index_path = db / "index.json"
-    original = json.loads(index_path.read_text())
-    for bad in ("../../outside", str(case.resolve()), "packs/../../outside"):
-        modified = json.loads(json.dumps(original))
-        modified["entries"][0]["pack_dir"] = bad
-        index_path.write_text(json.dumps(modified))
-        with pytest.raises(ValueError, match="unsafe pack_dir"):
-            load_included_packs(db)
-
-    modified = json.loads(json.dumps(original))
-    modified["entries"][0]["cve"] = "CVE-2099-99999"
-    index_path.write_text(json.dumps(modified))
-    with pytest.raises(ValueError, match="inconsistent"):
-        load_included_packs(db)

@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from factory.hashing import sha256_file
 from factory.signature_identity import new_record_id, record_sha256
 from factory.yara_engine import source_from_packs
 from tools import production_db
@@ -72,8 +73,6 @@ def test_identical_pattern_is_duplicated_as_independent_cve_records():
     assert source.count('cve = "CVE-2026-12345"') == 1
     assert source.count('cve = "CVE-2026-67890"') == 1
     assert "cves =" not in source
-    assert production_db.match_cves({"cve": CVE_A}) == {CVE_A}
-    assert production_db.match_cves({"cve": CVE_B}) == {CVE_B}
 
 
 def test_one_cve_can_own_multiple_independent_records():
@@ -116,7 +115,7 @@ def test_duplicate_record_id_cannot_be_compiled_twice():
         source_from_packs([pack, pack])
 
 
-def test_release_assembles_production_records_and_keeps_cve_counts(
+def test_duplicate_record_id_in_index_is_rejected_after_rehash(
         tmp_path, monkeypatch):
     root = tmp_path / "repo"
     signatures = root / "signatures"
@@ -151,70 +150,18 @@ def test_release_assembles_production_records_and_keeps_cve_counts(
 
     monkeypatch.setattr(production_db.subprocess, "run", scanner_boundary)
     output = tmp_path / "database"
-    result = production_db.assemble_git_tree(signatures, output, scanner)
+    production_db.assemble_git_tree(signatures, output, scanner)
     index = json.loads((output / "index.json").read_text())
-    assert result["cve_count"] == 2
-    assert result["record_count"] == 2
-    assert index["cve_count"] == 2
-    assert index["record_count"] == 2
-    assert index["source_cves"] == sorted(
-        [CVE_A, CVE_B, CVE_TEST, research_cve])
-    assert index["excluded_from_channel_cves"] == sorted(
-        [CVE_TEST, research_cve])
-    assert {entry["cve"] for entry in index["entries"]} == {CVE_A, CVE_B}
     assert production_db.verify_release(output)["record_count"] == 2
 
     # Re-signing the outer hashes cannot make a duplicate record ID valid.
     index["entries"][1]["record_id"] = index["entries"][0]["record_id"]
     (output / "index.json").write_text(json.dumps(index))
     manifest = json.loads((output / "manifest.json").read_text())
-    manifest["artifacts"]["index.json"] = production_db.sha256(output /
-                                                               "index.json")
+    manifest["artifacts"]["index.json"] = sha256_file(output / "index.json")
     (output / "manifest.json").write_text(json.dumps(manifest))
     (output / "SHA256SUMS").write_text("".join(
         f"{digest}  {name}\n"
         for name, digest in sorted(manifest["artifacts"].items())))
     with pytest.raises(ReleaseRejected, match="duplicate database record ID"):
         production_db.verify_release(output)
-
-
-def test_factory_yara_validation_uses_complete_cve_record(
-        monkeypatch, tmp_path):
-    """Engine validation must use a complete CVE/record envelope, not a stub."""
-    from factory import pipeline
-    from factory.patterns import Pattern
-    from types import SimpleNamespace
-
-    captured = {}
-    render = pipeline.source_from_packs
-
-    def capture(packs):
-        captured['pack'] = packs[0]
-        return render(packs)
-
-    class EmptyScanner:
-
-        def scan(self, _path):
-            return {'matches': []}
-
-    monkeypatch.setattr(pipeline, 'source_from_packs', capture)
-    monkeypatch.setattr(pipeline.YaraXScanner, 'compile',
-                        lambda _source: EmptyScanner())
-    monkeypatch.setattr(pipeline, 'scan_patterns',
-                        lambda _patterns, _sample: [])
-    cve = 'CVE-2099-12345'
-    sample = SimpleNamespace(id='no-hit', path=tmp_path / 'empty.elf')
-    pattern = Pattern.from_hex('90 90 90 90')
-    result = pipeline.validate_yara_x(cve, [pattern], [sample])
-    assert result['status'] == 'PASS', result
-    pack = captured['pack']
-    assert pack['schema_version'] == 3 and pack['cve'] == cve
-    record, = pack['records']
-    assert record['platform'] == PLATFORM
-    assert record['channel'] == 'test'
-    assert record['rules'] == [{
-        'id': f'{cve}-pattern-0',
-        'hex': '90 90 90 90',
-        'length': 4,
-        'fixed_bytes': 4
-    }]

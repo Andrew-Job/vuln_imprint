@@ -16,7 +16,8 @@ from pathlib import Path
 import re
 
 TAG = re.compile(r"v\d+\.\d+\.\d+\Z")
-from tools.production_db import ReleaseRejected, sha256, verify_release
+from factory.hashing import sha256_file
+from tools.production_db import ReleaseRejected, verify_release
 
 
 def write_reproducible_archive(root: Path, output: Path) -> None:
@@ -137,7 +138,7 @@ def build_product(database: Path, scanner: Path, version: str, out: Path):
                 check.stderr[:500])
         out.parent.mkdir(parents=True, exist_ok=True)
         write_reproducible_archive(root, out)
-    return {'product': str(out), 'sha256': sha256(out), 'version': version}
+    return {'product': str(out), 'sha256': sha256_file(out), 'version': version}
 
 
 def main():

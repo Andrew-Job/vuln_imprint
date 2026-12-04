@@ -168,18 +168,6 @@ class ELF:
                  self.raw[offset:offset + size])
                 for i, (address, offset, size) in enumerate(self.segments)]
 
-    def instruction_offset(self, address: int, section: str) -> int | None:
-        if self.kind == 1:
-            block = self.sections.get(section)
-            if block is None:
-                return None
-            base, offset, size = block
-            return offset + address - base if base <= address < base + size else None
-        for base, offset, size in self.segments:
-            if base <= address < base + size:
-                return offset + address - base
-        return None
-
     def symbol_ranges(self, names: list[str]) -> list[tuple[str, int, int]]:
         """Return bounded executable symbol ranges, never guesses from objdump text."""
         wanted = set(names)
