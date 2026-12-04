@@ -1,6 +1,4 @@
 """Manual authoring creates CVE-owned records with test/production channels."""
-import json
-
 import pytest
 
 from tools.manual_rules import initialize, check_manual_source, analyze_hex

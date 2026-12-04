@@ -6,15 +6,12 @@ __pycache__/
 .pytest_cache/
 .coverage
 *.py[cod]
-run/
-batch-output/
 release-output/
 dist/
 native-install/
-reviewed_cases/
 specimens/
+work/
 db/
-toolchain-matrix.json
 
 # Native build artifacts
 *.o

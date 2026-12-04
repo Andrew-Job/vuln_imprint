@@ -54,9 +54,6 @@ def verify(*, require_checkout: bool = False) -> dict:
     if not isinstance(lock.get('cargo_c_version'),
                       str) or not lock['cargo_c_version']:
         raise ValueError('missing pinned cargo-c version')
-    if not isinstance(lock.get('maturin_version'),
-                      str) or not lock['maturin_version']:
-        raise ValueError('missing pinned maturin version')
     sbom = lock.get('release_sbom_tool')
     if (not isinstance(sbom, dict) or sbom.get('name') != 'syft' or
             sbom.get('platform') != 'linux_amd64' or sbom.get('verification')

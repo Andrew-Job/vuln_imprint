@@ -6,7 +6,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from scripts.check_native_cve_corpus import run as run_corpus_check
 from scripts.check_cve_source_tree import check
 from tools.manual_rules import initialize
 from tools import production_db
@@ -32,7 +31,7 @@ def test_test_and_production_records_are_valid_without_quality_labels(tmp_path):
     assert check(tmp_path) == []
     create_record(target, 'CVE-2026-12345', 'test')
     create_record(target, 'CVE-2026-67890', 'production')
-    assert check(tmp_path) == []
+    assert check(tmp_path) == ['CVE-2026-12345', 'CVE-2026-67890']
 
 
 def test_research_only_cve_remains_in_source_catalog(tmp_path):
@@ -61,38 +60,11 @@ def test_fork_research_directory_cannot_enter_main(tmp_path):
 def test_source_change_must_preserve_pack_and_canonical_yara(tmp_path):
     target = project(tmp_path)
     case = create_record(target)
-    assert check(tmp_path) == []
+    assert check(tmp_path) == ['CVE-2026-12345']
     rule = case / 'rules-exec.yar'
     rule.write_text(rule.read_text().replace('90 90', '91 90', 1))
     with pytest.raises(ReleaseRejected, match='YARA source differs'):
         check(tmp_path)
-
-
-def test_invalid_review_artifact_is_rejected_but_not_required(tmp_path):
-    target = project(tmp_path)
-    case = create_record(target)
-    assert check(tmp_path) == []
-    (case / 'reviewed-evidence.json').write_text('{}')
-    with pytest.raises(ReleaseRejected, match='review artifact'):
-        check(tmp_path)
-
-
-def test_native_corpus_is_optional_until_a_cve_has_review_evidence(tmp_path):
-    target = project(tmp_path)
-    create_record(target, channel='production')
-    lock = tmp_path / 'release'
-    lock.mkdir()
-    (lock / 'reviewed-corpus.lock.json').write_text(
-        json.dumps({
-            'schema_version': 3,
-            'cases': {},
-        }))
-    assert run_corpus_check(tmp_path, tmp_path / 'native-scanner',
-                            'reviewed.example.org') == {
-                                'status': 'NO_REVIEWED_EVIDENCE',
-                                'reviewed_cve_count': 0,
-                                'cve_accuracy': 'NOT_ESTABLISHED'
-                            }
 
 
 def test_test_database_contains_both_channels_but_production_only_one(

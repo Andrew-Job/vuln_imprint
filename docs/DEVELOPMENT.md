@@ -20,7 +20,6 @@ python3 -m pip install -r requirements-dev.txt
 rustup toolchain install 1.99.1 --profile minimal
 cargo +1.99.1 install cargo-c --version 0.10.26 --locked
 bash scripts/bootstrap_yarax.sh
-bash scripts/build_yarax_python.sh
 make test-native
 ```
 
@@ -32,11 +31,6 @@ fetch Git sources. The library is installed under
 `${YARAX_PREFIX:-$HOME/.local}`. For direct CMake invocation, point
 `PKG_CONFIG_PATH` to that prefix's `lib/pkgconfig` directory. The Scanner
 has no dynamic `libyara_x_capi.so` dependency.
-
-`build_yarax_python.sh` builds the Python binding from the same pinned YARA-X
-source using Maturin. It uses the `release-lto` Cargo profile and the same
-target directory as the C API to reuse compiled Rust dependencies. An
-independently downloaded Python wheel is not used for this integration.
 
 ## First-party formatting
 
@@ -71,7 +65,7 @@ python -m tools.production_db verify --database build/db-test \
 
 `make test` executes first-party Python functionality, database and packaging
 tests. `make test-native` additionally executes integration tests requiring
-the native ELFIO adapter and installed YARA-X Python binding. A skipped
+the native ELFIO adapter. A skipped
 mandatory test is an error. The YARA-X C API smoke test is separately
 executed by `bootstrap_yarax.sh` and by native CI.
 
@@ -83,18 +77,19 @@ The signature-source check validates production rule syntax and recorded
 machine-code anchors. CVE-specific fix references, verified sample digests,
 match offsets and scope limits are recorded with production signatures.
 
-The separate `production_db review` workflow accepts per-record affected,
-fixed and unrelated sample controls bound to each `record_sha256`. This
-structured review workflow is distinct from specimen research and the
-product's native integration tests.
-
 Install `requirements-coverage.txt` to collect coverage locally with
 `make test-coverage`. Coverage percentages do not establish CVE accuracy.
 Tests exercise VulnImprint behavior and failure modes, not dependencies or
 GitHub workflow settings.
 
-For compiler research lanes, versions, provenance and independent holdout
-requirements, see [Toolchain matrix](TOOLCHAIN_MATRIX.md).
+## Mask research tools
+
+`tools.mask_miner` proposes masks from Debian affected/fixed binary pairs; see
+[Creating and validating CVE masks](CREATING_AND_VALIDATING_CVE_MASKS.md#3a-propose-candidates-with-toolsmask_miner).
+It needs the Factory requirements, GNU binutils (`readelf`), the authenticated
+GitHub CLI (`gh`) and HTTPS access to `snapshot.debian.org`, `api.osv.dev` and
+`api.github.com`. Keep its `--cache` directory inside the ignored `work/`
+directory. If your network requires a custom CA bundle, set `SSL_CERT_FILE`.
 
 ## Security and release boundaries
 
@@ -108,6 +103,6 @@ branch, tag and environment protections are configured by repository
 administrators rather than rechecked by workflow scripts. The database
 inclusion channel is not an accuracy or exploitability grade.
 
-Run untrusted upstream source-build recipes only in disposable isolated
-research environments without secrets, publication credentials or privileged
-host mounts. Factory does not itself sandbox arbitrary recipe commands.
+Run research tools that download and unpack third-party packages in disposable
+environments without secrets, publication credentials or privileged host
+mounts.

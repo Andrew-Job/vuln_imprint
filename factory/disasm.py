@@ -9,11 +9,12 @@ from dataclasses import dataclass
 from bisect import bisect_left
 from pathlib import Path
 
-from capstone import CS_ARCH_X86, CS_GRP_CALL, CS_GRP_JUMP, CS_MODE_64, Cs
+from capstone import (CS_ARCH_X86, CS_GRP_CALL, CS_GRP_JUMP, CS_MODE_64, Cs,
+                      CsError)
 from capstone.x86 import X86_OP_IMM, X86_OP_MEM, X86_REG_RIP
 
 from .elf import ELF, UnsupportedBinary
-from .patterns import Pattern
+from .patterns import MIN_FIXED_BYTES, MIN_PATTERN_BYTES, Pattern
 
 
 @dataclass(frozen=True)
@@ -23,7 +24,6 @@ class Instruction:
     file_offset: int
     raw: bytes
     normalized: Pattern
-    text: str
 
 
 def _clear_field(mask: bytearray, offset: int, size: int) -> bool:
@@ -65,9 +65,19 @@ def mask_instruction(
     return Pattern(raw, bytes(mask))
 
 
-def disassemble(path: Path,
-                symbols: list[str] | None = None,
-                max_instructions: int = 150000) -> list[Instruction]:
+def disassemble(
+        path: Path,
+        symbols: list[str] | None = None,
+        max_instructions: int = 150000,
+        address_ranges: list[tuple[int, int]] | None = None
+) -> list[Instruction]:
+    """Decode executable code into relocation-aware instructions.
+
+    symbols scopes decoding to named functions of an unstripped ELF;
+    address_ranges (virtual [start, end) pairs) scopes it for stripped
+    linked ELF files whose function bounds come from separate debug info.
+    Starting a range at a function's first byte keeps decoding aligned.
+    """
     if max_instructions < 1:
         raise ValueError('max_instructions must be positive')
     elf = ELF(path)
@@ -77,9 +87,32 @@ def disassemble(path: Path,
         raise UnsupportedBinary(
             'sectionless linked ELF is not a safe mining input')
     relocs = elf.relocations()
+    if symbols and address_ranges:
+        raise ValueError('use either symbols or address_ranges')
     scopes = elf.symbol_ranges(symbols) if symbols else None
+    if address_ranges:
+        scopes = _address_scopes(elf, address_ranges)
     if scopes is not None and not scopes:
         return []  # never silently fall back to unscoped mining
+    try:
+        return _decode(elf, relocs, scopes, max_instructions)
+    except CsError as exc:
+        # Surface decoder failures as a normal, catchable input error.
+        raise UnsupportedBinary(f'disassembly failed: {path}: {exc}') from exc
+
+
+def _address_scopes(elf: ELF, ranges) -> list[tuple[str, int, int]]:
+    """Intersect virtual ranges with code regions as (section, start, size)."""
+    scopes = []
+    for name, va, _offset, data in elf.code_regions():
+        for start, end in ranges:
+            lo, hi = max(start, va), min(end, va + len(data))
+            if lo < hi:
+                scopes.append((name, lo, hi - lo))
+    return sorted(scopes)
+
+
+def _decode(elf: ELF, relocs, scopes, max_instructions: int):
     decoder = Cs(CS_ARCH_X86, CS_MODE_64)
     decoder.detail = True
     decoder.skipdata = False
@@ -112,10 +145,8 @@ def disassemble(path: Path,
                     normalized = mask_instruction(decoded, entries[lo:hi])
                     if normalized is not None and key not in seen:
                         output.append(
-                            Instruction(
-                                name, decoded.address, insn_offset,
-                                bytes(decoded.bytes), normalized,
-                                f'{decoded.mnemonic} {decoded.op_str}'.strip()))
+                            Instruction(name, decoded.address, insn_offset,
+                                        bytes(decoded.bytes), normalized))
                         seen.add(key)
                         if len(output) >= max_instructions:
                             return sorted(output,
@@ -126,3 +157,42 @@ def disassemble(path: Path,
                 if cursor == before or cursor < len(block):
                     cursor += 1
     return sorted(output, key=lambda ins: ins.file_offset)
+
+
+def normalized_windows(instructions,
+                       min_instructions=6,
+                       max_instructions=15,
+                       min_bytes=MIN_PATTERN_BYTES,
+                       max_bytes=96,
+                       min_fixed=MIN_FIXED_BYTES):
+    """Extract contiguous instruction-aligned masked windows.
+
+    No candidate is fabricated by replacing unknown instruction bytes with
+    wildcards. Only decoded relative fields and supported relocations vary.
+    """
+    seen = set()
+    for start, first in enumerate(instructions):
+        buf, mask = bytearray(), bytearray()
+        last_end = first.file_offset
+        for j in range(start, min(len(instructions), start + max_instructions)):
+            ins = instructions[j]
+            if ins.section != first.section or ins.file_offset != last_end:
+                break
+            if len(buf) + len(ins.raw) > max_bytes:
+                break
+            buf.extend(ins.raw)
+            mask.extend(ins.normalized.mask)
+            last_end += len(ins.raw)
+            n = j - start + 1
+            if n < min_instructions or len(buf) < min_bytes:
+                continue
+            if mask.count(255) < min_fixed or mask.count(255) < .70 * len(mask):
+                continue
+            pat = Pattern(bytes(buf), bytes(mask))
+            atom = pat.atom()[1]
+            if len(atom) < 6:
+                continue
+            if pat.to_hex() in seen:
+                continue
+            seen.add(pat.to_hex())
+            yield pat, first.file_offset, n

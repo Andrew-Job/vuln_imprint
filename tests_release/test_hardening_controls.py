@@ -1,38 +1,10 @@
 """Executable security regressions for the production source, release and DB gates."""
 from __future__ import annotations
-import hashlib
-import io
-import json
-import os
 import shutil
 import subprocess
-import tarfile
 from pathlib import Path
-import pytest
 
-from scripts.safe_unpack_corpus import unpack
-from tools.production_db import ReleaseRejected, sha256
-
-
-def test_corpus_duplicates_symlinks_and_traversal_refused(tmp_path):
-    for kind in ('duplicate', 'symlink', 'traversal'):
-        archive = tmp_path / f'{kind}.tar.gz'
-        with tarfile.open(archive, 'w:gz') as t:
-            data = b'demo'
-            item = tarfile.TarInfo('../escape' if kind ==
-                                   'traversal' else 'CVE-1234/file')
-            item.size = len(data)
-            t.addfile(item, io.BytesIO(data))
-            if kind == 'duplicate':
-                t.addfile(item, io.BytesIO(data))
-            if kind == 'symlink':
-                link = tarfile.TarInfo('CVE-1234/link')
-                link.type = tarfile.SYMTYPE
-                link.linkname = '../../outside'
-                t.addfile(link)
-        with pytest.raises(ValueError):
-            unpack(archive, sha256(archive), tmp_path / f'extract-{kind}')
-        assert not (tmp_path / f'extract-{kind}').exists()
+from factory.hashing import sha256_file
 
 
 def test_no_python_required_for_bundled_scan(tmp_path):
@@ -41,8 +13,8 @@ def test_no_python_required_for_bundled_scan(tmp_path):
     db = root / 'share/vulnimprint/db'
     db.mkdir(parents=True)
     (db / 'database.yarc').write_bytes(b'compiled database sample')
-    (db /
-     'SHA256SUMS').write_text(f"{sha256(db/'database.yarc')}  database.yarc\n")
+    (db / 'SHA256SUMS'
+    ).write_text(f"{sha256_file(db/'database.yarc')}  database.yarc\n")
     (root / 'share/vulnimprint/RELEASE_VERSION').write_text('v0.1.0\n')
     source = Path(__file__).resolve().parents[1] / 'tools/vulnimprint.sh'
     launcher = root / 'bin/vulnimprint'

@@ -504,10 +504,15 @@ Report process(const fs::path& path, YRX_SCANNER* scanner,
             }
         }
         report.truncated = context.truncated;
+        // A CVE may own several records whose patterns are all named $v0...;
+        // the record (rule) and length must break ties so output is
+        // deterministic and matches the Python adapter's ordering.
         std::sort(report.hits.begin(), report.hits.end(),
                   [](const Hit& lhs, const Hit& rhs) {
-                      return std::tie(lhs.issue, lhs.offset, lhs.pattern) <
-                             std::tie(rhs.issue, rhs.offset, rhs.pattern);
+                      return std::tie(lhs.issue, lhs.offset, lhs.rule,
+                                      lhs.pattern, lhs.length) <
+                             std::tie(rhs.issue, rhs.offset, rhs.rule,
+                                      rhs.pattern, rhs.length);
                   });
     } catch (const std::exception& error) {
         report.error = error.what();

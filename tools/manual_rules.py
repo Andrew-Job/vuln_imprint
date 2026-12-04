@@ -4,20 +4,18 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 from pathlib import Path
 
-from tools.production_db import ReleaseRejected, CVE
-
-HEX_BYTE = re.compile(r'(?:[A-Fa-f0-9]{2}|\?\?)\Z')
+from factory.patterns import HEX_PATTERN, MIN_FIXED_BYTES, MIN_PATTERN_BYTES
+from factory.signature_identity import CVE_ID
+from tools.production_db import ReleaseRejected
 
 
 def normalized_hex(pattern: str) -> str:
-    tokens = pattern.strip().split()
-    if not tokens or not all(HEX_BYTE.fullmatch(token) for token in tokens):
+    if not HEX_PATTERN.fullmatch(pattern.strip()):
         raise ReleaseRejected(
             'manual signatures require hexadecimal byte tokens or ?? wildcards')
-    return ' '.join(token.upper() for token in tokens)
+    return ' '.join(pattern.upper().split())
 
 
 def analyze_hex(pattern: str) -> tuple[int, int]:
@@ -55,8 +53,9 @@ def initialize(cve: str,
                out: Path,
                *,
                record_key: str = 'default',
-               channel: str = 'test') -> dict:
-    if not isinstance(cve, str) or not CVE.fullmatch(cve):
+               channel: str = 'test',
+               notes: str | None = None) -> dict:
+    if not isinstance(cve, str) or not CVE_ID.fullmatch(cve):
         raise ReleaseRejected('invalid CVE identifier')
     if channel not in ('test', 'production'):
         raise ReleaseRejected('channel must be test or production')
@@ -77,10 +76,10 @@ def initialize(cve: str,
     for index, pattern in enumerate(patterns):
         normalized = normalized_hex(pattern)
         length, fixed = analyze_hex(normalized)
-        if length < 28 or fixed < 24:
+        if length < MIN_PATTERN_BYTES or fixed < MIN_FIXED_BYTES:
             raise ReleaseRejected(
-                'too-short manual rule; minimum 28 bytes / 24 completely fixed bytes'
-            )
+                f'too-short manual rule; minimum {MIN_PATTERN_BYTES} bytes / '
+                f'{MIN_FIXED_BYTES} completely fixed bytes')
         entries.append({
             'id': f'{cve}-manual-{index:02d}',
             'hex': normalized,
@@ -105,6 +104,7 @@ def initialize(cve: str,
             'rules':
                 entries,
             'notes':
+                notes or
                 'Manual machine-code record; correctness is evaluated separately.',
         }],
     }
@@ -134,6 +134,8 @@ def main(argv=None) -> int:
     init.add_argument('--channel',
                       choices=('test', 'production'),
                       default='test')
+    init.add_argument('--notes',
+                      help='fix reference, sample digests, limitations')
     init.add_argument('--output', type=Path, required=True)
     lint = sub.add_parser('lint')
     lint.add_argument('--directory', type=Path, required=True)
@@ -144,7 +146,8 @@ def main(argv=None) -> int:
                               args.hex,
                               args.output,
                               record_key=args.record_key,
-                              channel=args.channel)
+                              channel=args.channel,
+                              notes=args.notes)
         else:
             pack = json.loads((args.directory / 'pack.json').read_text())
             check_manual_source(pack,

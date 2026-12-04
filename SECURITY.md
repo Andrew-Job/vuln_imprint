@@ -1,9 +1,8 @@
 # Security policy
 
-VulnImprint processes untrusted executable files, source archives and CVE
-research inputs. Use appropriately isolated runners for experiments and do
-not feed unreviewed build commands to a privileged workstation or CI runner.
-The Factory does not sandbox external build recipes.
+VulnImprint processes untrusted executable files, downloaded packages and CVE
+research inputs. Use appropriately isolated runners for experiments and keep
+secrets and publication credentials out of research environments.
 
 ## Private vulnerability reports
 

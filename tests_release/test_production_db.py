@@ -1,14 +1,13 @@
 """Offline DB integrity tests; these do not claim CVE detector correctness."""
 import json
 import tarfile
-from pathlib import Path
 
 import pytest
 
+from factory.hashing import sha256_file
 from factory.signature_identity import new_record_id, record_sha256
-from factory.yara_engine import source_from_packs
-from tools.production_db import (review_cases, ReleaseRejected, verify_release,
-                                 sha256, validate_case, validate_source_pack)
+from tools.production_db import (ReleaseRejected, verify_release,
+                                 validate_source_pack)
 
 CVE = 'CVE-2026-12345'
 PLATFORM = {
@@ -18,14 +17,6 @@ PLATFORM = {
     'bits': 64,
     'abi': 'sysv'
 }
-
-
-def test_cannot_publish_zero_packs(tmp_path):
-    cases = tmp_path / 'cases'
-    cases.mkdir()
-    with pytest.raises(ReleaseRejected, match='requires >=1000'):
-        review_cases(cases, Path('/usr/bin/true'), min_cves=1000)
-    assert not (tmp_path / 'out').exists()
 
 
 def _record(cve=CVE, *, channel='production', pattern=None):
@@ -109,7 +100,7 @@ def dummy_db(path):
     (path / 'database.yar').write_text('rule fixture {}')
     (path / 'index.json').write_text(json.dumps(index))
     (path / 'database-report.json').write_text(json.dumps(report))
-    files = {p.name: sha256(p) for p in path.iterdir()}
+    files = {p.name: sha256_file(p) for p in path.iterdir()}
     manifest = {
         'schema_version': 3,
         'artifacts': files,
@@ -133,7 +124,7 @@ def _rehash_db(database):
     manifest_path = database / 'manifest.json'
     manifest = json.loads(manifest_path.read_text())
     for name in manifest['artifacts']:
-        manifest['artifacts'][name] = sha256(database / name)
+        manifest['artifacts'][name] = sha256_file(database / name)
     manifest_path.write_text(json.dumps(manifest))
     (database / 'SHA256SUMS').write_text(''.join(
         f'{digest}  {name}\n'
@@ -216,41 +207,7 @@ def test_release_contents_binds_embedded_database_and_download_bytes(tmp_path):
     (other / 'database-report.json').write_text(json.dumps(alt_report))
     _rehash_db(other)
     make_product(other)
-    contents['artifacts'][product.name] = sha256(product)
+    contents['artifacts'][product.name] = sha256_file(product)
     statement_path.write_text(json.dumps(contents))
     with pytest.raises(ReleaseRejected, match='does not bind embedded DB'):
         verify_contents(statement_path, tmp_path)
-
-
-def test_review_requires_matching_cve_source(tmp_path):
-    cases = tmp_path / 'cases'
-    case = cases / CVE
-    case.mkdir(parents=True)
-    git = tmp_path / 'validated'
-    git.mkdir()
-    canonical = git / CVE
-    canonical.mkdir()
-    pack = _pack()
-    source = source_from_packs([pack])
-    for directory in (case, canonical):
-        (directory / 'pack.json').write_text(json.dumps(pack))
-        (directory / 'rules-exec.yar').write_text(source)
-        (directory / 'reviewed-evidence.json').write_text('{}')
-    scanner = tmp_path / 'scanner'
-    scanner.write_text('#!/bin/sh\nexit 0\n')
-    scanner.chmod(0o755)
-    with pytest.raises(ReleaseRejected,
-                       match='mismatched evidence schema or CVE'):
-        review_cases(cases, scanner, signatures=git)
-
-
-def test_unknown_corpus_cve_cannot_be_auto_published(tmp_path):
-    cases = tmp_path / 'cases'
-    case = cases / CVE
-    case.mkdir(parents=True)
-    (case / 'pack.json').write_text(json.dumps(_pack()))
-    canonical = tmp_path / 'validated'
-    canonical.mkdir()
-    with pytest.raises(ReleaseRejected,
-                       match='Git signature / reviewed corpus CVE mismatch'):
-        review_cases(cases, Path('/usr/bin/true'), signatures=canonical)

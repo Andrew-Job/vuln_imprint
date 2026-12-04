@@ -56,8 +56,9 @@ reviewed, reproduced and improved independently.
   original file offsets using YARA-X rules.
 - **Signature database:** stores CVE-owned records, each with its own identity,
   platform profile and alternative machine-code patterns.
-- **Signature Factory:** supports source provenance, compiler-aware research,
-  disassembly, pattern generation and validation.
+- **Signature Factory:** supports candidate mining from affected/fixed Debian
+  binary pairs, disassembly, mask generation and screening on real ELF
+  controls.
 
 The [CVE source tree](signatures/README.md) contains the maintained records.
 The compiled database accompanying each release is the authoritative catalog

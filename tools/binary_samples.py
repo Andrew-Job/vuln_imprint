@@ -15,9 +15,9 @@ import sys
 from pathlib import Path
 
 from factory.patterns import Pattern
+from factory.signature_identity import CVE_ID
 from tools.manual_rules import analyze_hex, normalized_hex
 
-_CVE = re.compile(r'CVE-\d{4}-\d{4,}\Z')
 _HASH = re.compile(r'[a-f0-9]{64}\Z')
 _LABELS = {'affected', 'fixed', 'backport', 'unrelated'}
 
@@ -90,7 +90,7 @@ def _patterns(args) -> tuple[str, list[Pattern]]:
 
 def evaluate(cve: str, manifest: Path, patterns: list[Pattern],
              origin: str) -> dict:
-    if not _CVE.fullmatch(cve):
+    if not CVE_ID.fullmatch(cve):
         raise SampleError('invalid CVE ID')
     specification = json.loads(manifest.read_text(encoding='utf-8'))
     if specification.get('schema_version') != 1 or specification.get(

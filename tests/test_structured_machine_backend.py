@@ -3,12 +3,10 @@
 These are NOT tests of Capstone or pyelftools internals: they check that the
 VulnImprint adapter correctly maps code ranges, symbol scopes and mask bytes.
 """
-from pathlib import Path
-import subprocess
-
 import pytest
 from capstone import CS_ARCH_X86, CS_MODE_64, Cs
 
+from tests.support import compile_object
 from factory.disasm import disassemble, mask_instruction
 from factory.elf import ELF, UnsupportedBinary
 
@@ -43,26 +41,18 @@ def test_unknown_relocations_and_out_of_instruction_fields_fail_closed():
 
 
 def test_real_elf_functions_and_relocation_masking(tmp_path):
-    source = tmp_path / 'component.c'
-    source.write_text('''
+    obj = compile_object(
+        tmp_path, 'component.c', '''
 extern int helper(int);
 __attribute__((noinline)) int feature(int n){ return helper(n + 17); }
 __attribute__((noinline)) int other(int n){ return n * 5; }
 ''')
-    obj = tmp_path / 'component.o'
-    subprocess.run(
-        ['gcc', '-O2', '-fno-pie', '-c',
-         str(source), '-o',
-         str(obj)],
-        check=True,
-        capture_output=True)
     elf = ELF(obj)
     assert elf.kind == 1 and elf.machine == 62
     assert elf.executable_ranges()
     assert any(name == '.text' for name, _, _ in elf.symbol_ranges(['feature']))
     relocs = elf.relocations()
-    assert relocs.get(
-        '.text'), 'actual GCC external call relocation must be present'
+    assert relocs.get('.text'), 'the external call must carry a relocation'
     only_feature = disassemble(obj, symbols=['feature'])
     assert only_feature and all(ins.section == '.text' for ins in only_feature)
     assert any(0 in ins.normalized.mask for ins in only_feature)

@@ -28,4 +28,11 @@ target_link_libraries(vulnimprint-scan PRIVATE
   "${YARAX_STATIC_ARCHIVE}" ${YARAX_STATIC_DEPENDENCIES}
   Threads::Threads OpenSSL::Crypto)
 target_compile_options(vulnimprint-scan PRIVATE -Wall -Wextra -Wpedantic -Werror)
+# The scanner parses untrusted ELF files: build it as a hardened PIE.
+set_target_properties(vulnimprint-scan PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_compile_options(vulnimprint-scan PRIVATE -fstack-protector-strong)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_options(vulnimprint-scan PRIVATE
+    -pie -Wl,-z,relro,-z,now,-z,noexecstack)
+endif()
 install(TARGETS vulnimprint-scan RUNTIME DESTINATION bin)

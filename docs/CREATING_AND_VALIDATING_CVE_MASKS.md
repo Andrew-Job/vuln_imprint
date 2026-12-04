@@ -26,6 +26,10 @@ Extract them without modifying their machine code (`dpkg-deb -x` for `.deb`,
 `rpm2cpio | cpio` for `.rpm`, `unzip` for wheels). Confirm their ELF type and
 record their package origin, SHA-256 and exact build configuration.
 
+For Debian components, `tools.debian_corpus` downloads hash-verified packages
+and their `-dbgsym` symbols from [snapshot.debian.org](https://snapshot.debian.org);
+the [candidate miner](#3a-propose-candidates-with-toolsmask_miner) uses them.
+
 **B — Source-built binaries.** Check out affected and fully fixed revisions
 into separate clean directories. Use the component's normal build procedure
 with comparable compiler, optimization and feature flags; retain the ELF files
@@ -101,7 +105,7 @@ This checks instruction boundaries, **not** semantics. Review the decoded
 instructions and actual control-flow edges separately; all selected bytes must
 belong to the intended source-derived operation. Do not assume a fixed build
 cannot retain the same window behind a newly added guard. Record such
-backport limitations explicitly and use real fixed/backport controls.
+backport behavior explicitly and use real fixed/backport controls.
 
 Use the existing Factory disassembler/normalizer to obtain a space-separated
 YARA-X hex pattern. Wildcard relocation, address and relative branch/call
@@ -113,6 +117,46 @@ distinct vulnerable machine-code forms rather than widening one mask until
 it matches unrelated code. If the component has Unicode or wide-character
 build modes, inspect each affected code form separately; a YARA string
 `wide` modifier does not turn a machine-code mask into a wide-character variant.
+
+## 3a. Propose candidates with `tools.mask_miner`
+
+For C components packaged by Debian, `tools.mask_miner` derives candidate
+windows from an affected/fixed build pair. Write a job file:
+
+```json
+{"cve": "CVE-YYYY-NNNN", "source": "libxml2",
+ "affected": "2.15.3+dfsg-1", "fixed": "2.15.4+dfsg-1",
+ "other_affected": ["2.15.2+dfsg-0.1"]}
+```
+
+- `fixed` is the first Debian version that ships the upstream fix.
+- `affected` is the latest upload whose upstream release is strictly earlier
+  than the fix release. A `~bpo` or `~deb` build of the fixed release contains
+  the fix and is not an affected build.
+- `other_affected` lists at least one earlier release; a candidate must match
+  it as well as `affected`.
+
+```bash
+python -m tools.mask_miner --job work/jobs/CVE-YYYY-NNNN.json \
+  --cache work/cache --output work/out/CVE-YYYY-NNNN.json
+```
+
+It needs network access, an authenticated GitHub CLI (`gh`) and GNU binutils.
+The miner downloads the upstream fix, locates the patched functions in the
+affected build and returns windows that cover code the fix changed, match every
+affected build and match no fixed build and no unrelated Debian library. The
+report lists each candidate's `hex`, `va`, `file_offset` and
+`changed_line_instructions` (overlap with the patched source lines; higher is
+better). A library without debug symbols for both builds yields no candidates;
+use route B or localize the code manually.
+
+**Review every candidate against the upstream hunk.** Accept a window when its
+decoded instructions contain the operation the patch removes or replaces: a
+constant (`sizeof(xaddr.sa)` compiled as `mov dword ptr [rsp+...], 0x10`), a
+width or sign conversion, the order of two calls, or the code directly before
+a missing comparison. A window that differs from the fixed build only through
+register allocation or code layout does not characterize the vulnerability;
+choose another window or another CVE.
 
 ## 4. Screen the masks on real ELF controls
 
@@ -149,7 +193,7 @@ including any FN; report unsupported compiler/optimization forms rather than
 removing them from the results or weakening the mask to force coverage.
 Independently validate the frozen mask on held-out binaries. If a holdout is
 used to adjust the mask, it becomes a discovery sample. Preliminary screening
-is not native YARA-X/Scanner acceptance.
+uses the reference matcher; native YARA-X/Scanner acceptance is a separate step.
 
 ## 5. Add the CVE record
 
@@ -173,13 +217,13 @@ Use the native Scanner with the assembled database on affected, fixed and
 held-out control ELF files. Check actual CVE, `record_id`, pattern IDs and
 **file offsets**, not merely whether any rule matched. Preserve SHA-256,
 TP/TN/FP/FN and native command logs. Only select `production` for a record whose
-claimed machine-code profile and limitations are supported by the evidence;
+claimed machine-code profile and scope are supported by the evidence;
 channel assignment does not prove detection correctness or exploitability.
 GitHub Actions validates native integration and release database consistency.
 
 Commit only the production `pack.json` and canonical `rules-exec.yar` for a
 new detection. Record the vulnerability-specific fix, supported machine-code
-forms, affected/fixed sample SHA-256, match offsets and known limitations in
+forms, affected/fixed sample SHA-256, match offsets, screening counts and scope in
 the CVE record `notes`. Retain the full sample matrix and reproduction logs
 for reviewer verification outside the product source tree; do not commit
 specimen binaries or investigation artifacts. The reviewer must be able to

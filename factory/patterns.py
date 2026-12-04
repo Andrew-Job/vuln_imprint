@@ -4,8 +4,17 @@ Do not use this as a replacement for the YARA-X production runtime. It verifies
 our emitted subset without requiring network access or third-party packages.
 """
 from __future__ import annotations
+import re
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Sequence
+
+# One hex token per byte ("4F" or "??"), separated by whitespace.
+HEX_PATTERN = re.compile(
+    r"(?:[0-9A-Fa-f]{2}|\?\?)(?:\s+(?:[0-9A-Fa-f]{2}|\?\?))*\Z")
+# A production mask must be long enough and mostly fixed to be specific.
+MIN_PATTERN_BYTES = 28
+MIN_FIXED_BYTES = 24
 
 
 @dataclass(frozen=True)
@@ -25,15 +34,24 @@ class Pattern:
         return cls(bytes(0 if ch == '??' else int(ch, 16) for ch in chunks),
                    bytes(0 if ch == '??' else 255 for ch in chunks))
 
-    def to_hex(self):
+    @cached_property
+    def _hex(self) -> str:
         return ' '.join(
             f'{b:02X}' if m else '??' for b, m in zip(self.data, self.mask))
 
-    @property
-    def fixed(self):
+    def to_hex(self) -> str:
+        return self._hex
+
+    @cached_property
+    def fixed(self) -> int:
         return self.mask.count(255)
 
     def atom(self):
+        """Longest fixed run as (offset, bytes); computed once per pattern."""
+        return self._atom
+
+    @cached_property
+    def _atom(self) -> tuple[int, bytes]:
         best = (0, b'')
         start = 0
         for i in range(len(self.mask) + 1):

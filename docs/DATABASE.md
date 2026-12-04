@@ -58,7 +58,7 @@ artifacts for its exact coverage rather than relying on a static count in
 this document.
 
 Production signatures include CVE-specific source references, binary sample
-digests, observed offsets and coverage limitations in their source records.
+digests, observed offsets and coverage scope in their source records.
 Detailed specimen matrices remain part of the review process, not the product
 documentation.
 
@@ -70,20 +70,9 @@ recognized profiles requires coordinated support in Scanner, Factory,
 source validation and native integration tests. A JSON metadata edit alone
 is insufficient. See [Architecture](ARCHITECTURE.md).
 
-## Review and assembly
-
-Reviewed evidence schema 3 binds the exact `record_id` and `record_sha256`,
-explicit `sample_ids`, training lineages and controls for each record. A
-sibling record's finding does not satisfy a positive or negative control.
-The reviewer evaluates affected, fixed, backport and unrelated examples
-within each claimed compiler profile. Existing production records without
-reviewed evidence remain selectable for assembly; acceptance of newly
-changed records is separately reviewed.
+## Assembly
 
 ```bash
-python -m tools.production_db review --cases CASES \
-  --scanner build/scanner/vulnimprint-scan --signatures signatures
-
 python -m tools.production_db assemble --signatures signatures \
   --channel test --output build/db-test \
   --scanner build/scanner/vulnimprint-scan
@@ -96,13 +85,10 @@ python -m tools.production_db verify --database build/db-production \
   --scanner build/scanner/vulnimprint-scan
 ```
 
-`review` validates independent evidence without generating a database.
 `assemble` is the only release database builder: it reads Git-tracked
-source and compiles with native YARA-X. Factory may create temporary
-research snapshots with `factory.database.merge_packs`; these are not
-release databases and cannot replace `assemble` artifacts. `verify` checks
-the built artifacts. Source structure and successful compilation alone do
-not validate CVE semantics.
+source and compiles with native YARA-X. `verify` checks the built artifacts.
+Source structure and successful compilation alone do not validate CVE
+semantics.
 
 The database format version is **1**; `pack.json` schema version is **3**.
 Database artifacts are:
