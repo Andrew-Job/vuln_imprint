@@ -26,6 +26,13 @@ Extract them without modifying their machine code (`dpkg-deb -x` for `.deb`,
 `rpm2cpio | cpio` for `.rpm`, `unzip` for wheels). Confirm their ELF type and
 record their package origin, SHA-256 and exact build configuration.
 
+For Debian components, `tools.debian_corpus` downloads package files from the
+immutable [snapshot.debian.org](https://snapshot.debian.org) archive, verifies
+each against the archive's SHA-1 file name, records its SHA-256 and unpacks it
+with bounded, link-free extraction. The matching `-dbgsym` package supplies
+function bounds and DWARF line tables for the same build ID. The
+[candidate miner](#3a-propose-candidates-with-toolsmask_miner) uses both.
+
 **B — Source-built binaries.** Check out affected and fully fixed revisions
 into separate clean directories. Use the component's normal build procedure
 with comparable compiler, optimization and feature flags; retain the ELF files
@@ -101,7 +108,7 @@ This checks instruction boundaries, **not** semantics. Review the decoded
 instructions and actual control-flow edges separately; all selected bytes must
 belong to the intended source-derived operation. Do not assume a fixed build
 cannot retain the same window behind a newly added guard. Record such
-backport limitations explicitly and use real fixed/backport controls.
+backport behavior explicitly and use real fixed/backport controls.
 
 Use the existing Factory disassembler/normalizer to obtain a space-separated
 YARA-X hex pattern. Wildcard relocation, address and relative branch/call
@@ -113,6 +120,61 @@ distinct vulnerable machine-code forms rather than widening one mask until
 it matches unrelated code. If the component has Unicode or wide-character
 build modes, inspect each affected code form separately; a YARA string
 `wide` modifier does not turn a machine-code mask into a wide-character variant.
+
+## 3a. Propose candidates with `tools.mask_miner`
+
+For C components packaged by Debian, `tools.mask_miner` derives candidate
+windows from an affected/fixed build pair. Write a job file:
+
+```json
+{"cve": "CVE-YYYY-NNNN", "source": "libxml2",
+ "affected": "2.15.3+dfsg-1", "fixed": "2.15.4+dfsg-1",
+ "other_affected": ["2.15.2+dfsg-0.1"]}
+```
+
+- `fixed` is the first Debian version that ships the upstream fix.
+- `affected` is the latest upload whose upstream release is strictly earlier
+  than the fix release. A `~bpo` or `~deb` build of the fixed release contains
+  the fix and is not an affected build.
+- `other_affected` lists at least one earlier release; a candidate must match
+  it as well as `affected`.
+
+```bash
+python -m tools.mask_miner --job work/jobs/CVE-YYYY-NNNN.json \
+  --cache work/cache --output work/out/CVE-YYYY-NNNN.json
+```
+
+The command needs network access to `snapshot.debian.org`, `api.osv.dev` and
+`api.github.com`, an authenticated GitHub CLI (`gh`) and GNU binutils. Fix
+references come from OSV and, when OSV has no record, from the CVE.org record.
+The miner then:
+
+1. downloads the upstream fix diff and names the patched functions from its
+   hunk headers;
+2. resolves those functions in the affected build through the `-dbgsym` symbol
+   table and DWARF line table, and aligns each with its counterpart in the
+   fixed build;
+3. cuts instruction-aligned masked windows inside those functions and keeps
+   only windows that cover instructions the fix changed, match `affected` and
+   every `other_affected` build, and match no fixed build and no unrelated
+   Debian library (about fifty libraries from other source packages);
+4. ranks candidates by overlap with the patched source lines.
+
+The report lists, per library, the patched functions, `unanchored_functions`
+(no counterpart in the fixed build, so no candidates), and candidates with
+`hex`, `va`, `file_offset`, `changed_line_instructions`, `changed_instructions`
+and `other_affected_hits`. A library without a fixed counterpart and
+`-dbgsym` for both builds yields no candidates; use route B or localize the
+code manually instead.
+
+**Review every candidate against the upstream hunk.** Accept a window when its
+decoded instructions contain the operation the patch removes or replaces: a
+constant (`sizeof(xaddr.sa)` compiled as `mov dword ptr [rsp+...], 0x10`), a
+width or sign conversion, the order of two calls, or the code directly before
+a missing comparison. A window that differs from the fixed build only through
+register allocation or code layout does not characterize the vulnerability;
+choose another window or another CVE. Mining separates the supplied builds;
+the review decides whether the window is the vulnerable computation.
 
 ## 4. Screen the masks on real ELF controls
 
@@ -149,7 +211,7 @@ including any FN; report unsupported compiler/optimization forms rather than
 removing them from the results or weakening the mask to force coverage.
 Independently validate the frozen mask on held-out binaries. If a holdout is
 used to adjust the mask, it becomes a discovery sample. Preliminary screening
-is not native YARA-X/Scanner acceptance.
+uses the reference matcher; native YARA-X/Scanner acceptance is a separate step.
 
 ## 5. Add the CVE record
 
@@ -173,13 +235,13 @@ Use the native Scanner with the assembled database on affected, fixed and
 held-out control ELF files. Check actual CVE, `record_id`, pattern IDs and
 **file offsets**, not merely whether any rule matched. Preserve SHA-256,
 TP/TN/FP/FN and native command logs. Only select `production` for a record whose
-claimed machine-code profile and limitations are supported by the evidence;
+claimed machine-code profile and scope are supported by the evidence;
 channel assignment does not prove detection correctness or exploitability.
 GitHub Actions validates native integration and release database consistency.
 
 Commit only the production `pack.json` and canonical `rules-exec.yar` for a
 new detection. Record the vulnerability-specific fix, supported machine-code
-forms, affected/fixed sample SHA-256, match offsets and known limitations in
+forms, affected/fixed sample SHA-256, match offsets, screening counts and scope in
 the CVE record `notes`. Retain the full sample matrix and reproduction logs
 for reviewer verification outside the product source tree; do not commit
 specimen binaries or investigation artifacts. The reviewer must be able to

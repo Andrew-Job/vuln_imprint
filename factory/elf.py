@@ -6,6 +6,7 @@ This module does not implement an independent ELF parser.
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 from io import BytesIO
 from pathlib import Path
 
@@ -38,6 +39,8 @@ class ELF:
 
     def __init__(self, path: Path):
         self.path = Path(path)
+        self._spans: list[tuple[int, int, str]] | None = None
+        self._span_starts: list[int] = []
         if self.path.stat().st_size > (1 << 30):
             raise UnsupportedBinary('ELF input exceeds 1 GiB limit')
         self.raw = self.path.read_bytes()
@@ -75,11 +78,14 @@ class ELF:
                 offset = int(section['sh_offset'])
                 size = int(section['sh_size'])
                 self._check_range(offset, size)
-                if section.name in self.sections:
-                    raise UnsupportedBinary(
-                        'duplicate executable ELF section name')
-                self.sections[section.name] = (address, offset, size)
-                self._section_indexes[index] = section.name
+                # Section names are not unique in valid ELF files (for example
+                # repeated .text in relocatable objects); the native scanner
+                # accepts them, so disambiguate by section index here.
+                key = section.name
+                if key in self.sections:
+                    key = f'{section.name}#{index}'
+                self.sections[key] = (address, offset, size)
+                self._section_indexes[index] = key
             for segment in self._file.iter_segments():
                 if segment['p_type'] != 'PT_LOAD':
                     continue
@@ -206,6 +212,20 @@ class ELF:
                     found.add(signature)
         return sorted(ranges)
 
+    def _section_at(self, address: int) -> str | None:
+        """Executable section containing a virtual address (O(log n))."""
+        if self._spans is None:
+            self._spans = sorted(
+                (base, base + size, name)
+                for name, (base, _, size) in self.sections.items()
+                if size)
+            self._span_starts = [span[0] for span in self._spans]
+        index = bisect_right(self._span_starts, address) - 1
+        if index < 0:
+            return None
+        start, end, name = self._spans[index]
+        return name if start <= address < end else None
+
     def relocations(self) -> dict[str, list[tuple[int, int | None]]]:
         """Relocation coordinates are target-section-relative for ET_REL."""
         result = {}
@@ -224,7 +244,7 @@ class ELF:
                         (base + address, width))
                 else:
                     # Dynamic relocation offsets are virtual addresses.
-                    for name, (base, _, size) in self.sections.items():
-                        if base <= address < base + size:
-                            result.setdefault(name, []).append((address, width))
+                    name = self._section_at(address)
+                    if name is not None:
+                        result.setdefault(name, []).append((address, width))
         return result

@@ -55,6 +55,15 @@ and verifies their content on use. Record metadata is published atomically.
 Cached objects may be deleted and recreated from their verified sources;
 cache presence alone is never evidence of CVE accuracy or upstream trust.
 
+## Debian snapshot binaries
+
+Ready-made research binaries come from `snapshot.debian.org`, whose files are
+immutable and addressed by SHA-1. `tools.debian_corpus` accepts only that host
+over HTTPS, checks each download against its SHA-1 name, records its SHA-256
+and unpacks `.deb` members without creating links or leaving the target
+directory. The matching `-dbgsym` package provides symbols and DWARF for the
+same build ID. Specimen binaries and package caches stay outside the Git tree.
+
 ## Factory parsing and release SBOM (pinned dependencies)
 
 - `requirements-factory.txt` pins **pyelftools 0.33** and **Capstone 5.0.9**.

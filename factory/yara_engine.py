@@ -1,18 +1,17 @@
 """Production YARA-X adapter: compile and scan CVE-owned database records."""
 from __future__ import annotations
 
-import hashlib
 import importlib
 import re
 from pathlib import Path
 
+from .hashing import sha256_file
 from .signature_identity import (SUPPORTED_PLATFORM, cve_pack_records,
                                  record_identity)
 
 
-def _file_sha256(path: Path) -> str:
-    with Path(path).open("rb") as source:
-        return hashlib.file_digest(source, "sha256").hexdigest()
+class YaraXUnavailable(RuntimeError):
+    """The pinned YARA-X Python binding is not installed."""
 
 
 def _load_yara_x():
@@ -22,7 +21,7 @@ def _load_yara_x():
     except ModuleNotFoundError as exc:
         if exc.name != "yara_x":
             raise
-        raise RuntimeError(
+        raise YaraXUnavailable(
             "YARA-X is required: build Python binding from pinned source with "
             "scripts/build_yarax_python.sh") from exc
 
@@ -162,5 +161,5 @@ def compile_database(directory: Path):
         "cve_count": len({pack["cve"] for pack in packs}),
         "source": str(target),
         "compiled": str(output),
-        "sha256": _file_sha256(output),
+        "sha256": sha256_file(output),
     }

@@ -9,7 +9,7 @@ and translate findings to original file offsets. Scanning does not execute
 or emulate the target.
 
 ```text
-Factory (Python): source provenance, builds, disassembly, pattern validation
+Factory (Python): source provenance, builds, Debian binary pairs, disassembly, pattern validation
       |
       v
 signatures/CVE-*/: research.json or pack.json + rules-exec.yar
@@ -72,7 +72,8 @@ A CVE may own zero or more independent records, each with a canonical
 separately owned record. Channel selection determines database inclusion,
 **not** detection confidence.
 
-Factory records source/compiler provenance and checks proposed patterns
+Factory records source/compiler provenance, derives candidate windows from
+affected/fixed binary pairs (`tools.mask_miner`) and checks proposed patterns
 against YARA-X. `production_db review` validates independently collected
 per-record evidence; it does not generate a database. `production_db assemble`
 is the release database builder and reads records from the Git source tree.

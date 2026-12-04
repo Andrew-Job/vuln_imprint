@@ -9,6 +9,9 @@ import hashlib, json, os, re, subprocess, tempfile, urllib.request, tarfile, zip
 from pathlib import Path
 from dataclasses import dataclass
 from collections import Counter
+from functools import cached_property
+from itertools import islice
+from .hashing import sha256_file
 from .patterns import Pattern
 from .toolchains import check_profile
 from .build_provenance import verify_record
@@ -16,7 +19,7 @@ from .git_source import get_git_source
 from .evidence_isolation import is_independent_holdout
 from .archive_safety import extract_zip
 from .artifact_store import ArtifactStore
-from .yara_engine import YaraXScanner, source_from_packs
+from .yara_engine import YaraXScanner, YaraXUnavailable, source_from_packs
 
 
 @dataclass
@@ -31,8 +34,10 @@ class Sample:
     provenance: dict
     elf: ELF
 
-    @property
+    @cached_property
     def regions(self):
+        # Computed once: executable_ranges() copies the code bytes, and every
+        # candidate/sample comparison reads this property.
         return self.elf.executable_ranges()
 
 
@@ -52,7 +57,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def environment_versions():
     result = {'python': sys.version.split()[0]}
-    for tool in ('objdump', 'gcc', 'clang'):
+    for tool in ('gcc', 'clang'):
         try:
             proc = subprocess.run([tool, '--version'],
                                   text=True,
@@ -65,9 +70,7 @@ def environment_versions():
     return result
 
 
-def sha256(path: Path):
-    with Path(path).open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+sha256 = sha256_file
 
 
 def _safe_extract_tar(archive: Path, dest: Path):
@@ -96,6 +99,7 @@ def acquire(entry: dict, root: Path, work: Path) -> Path:
     `commands` are optional trusted, argument-vector build commands and are
     intentionally separate from the CVE matching logic.
     """
+    known_digest = None  # SHA-256 already verified for `path`, if any
     if 'path' in entry:
         path = Path(entry['path'].format(work=str(work.resolve()),
                                          root=str(
@@ -115,7 +119,12 @@ def acquire(entry: dict, root: Path, work: Path) -> Path:
         path = Path(matches[0])
     elif 'glob' in entry:
         import glob
-        matches = sorted(glob.glob(entry['glob']))
+        # Like `path`, a relative glob is anchored at the manifest directory,
+        # never at the process working directory.
+        expression = entry['glob']
+        if not os.path.isabs(expression):
+            expression = str(root / expression)
+        matches = sorted(glob.glob(expression))
         if not matches:
             raise FileNotFoundError('no file matches ' + entry['glob'])
         if len(matches) > 1:
@@ -131,9 +140,12 @@ def acquire(entry: dict, root: Path, work: Path) -> Path:
             raise ValueError('HTTPS URL is mandatory')
         path = work / ('download-' +
                        hashlib.sha256(entry['url'].encode()).hexdigest()[:16])
-        if path.exists() and sha256(path) != entry['sha256']:
-            # Never reuse a partial or corrupted download from a previous run.
-            path.unlink()
+        if path.exists():
+            if sha256(path) == expected:
+                known_digest = expected
+            else:
+                # Never reuse a partial or corrupted download from a previous run.
+                path.unlink()
         if not path.exists():
             temporary = None
             try:
@@ -160,6 +172,7 @@ def acquire(entry: dict, root: Path, work: Path) -> Path:
                     output.flush()
                     os.fsync(output.fileno())
                 os.replace(temporary, path)
+                known_digest = expected  # verified while streaming
             finally:
                 if temporary is not None:
                     temporary.unlink(missing_ok=True)
@@ -167,14 +180,16 @@ def acquire(entry: dict, root: Path, work: Path) -> Path:
         raise ValueError('sample requires path, glob or url')
     if not path.exists():
         raise FileNotFoundError(path)
-    if entry.get('sha256') and sha256(path) != entry['sha256']:
-        raise ValueError('SHA256 mismatch for ' + str(path))
+    if entry.get('sha256'):
+        known_digest = known_digest or sha256(path)
+        if known_digest != entry['sha256']:
+            raise ValueError('SHA256 mismatch for ' + str(path))
     if entry.get('member_glob') or entry.get('member'):
         pattern = entry.get('member_glob') or entry['member']
         if not isinstance(pattern, str) or not pattern:
             raise ValueError(
                 'archive member selector must be a nonempty string')
-        archive_digest = sha256(path)
+        archive_digest = known_digest or sha256(path)
         if path.suffix.lower() in ('.zip', '.whl'):
             with zipfile.ZipFile(path) as zf:
                 matching = [
@@ -402,6 +417,24 @@ def _prepare(manifest: dict,
             verify_record(folder, source_info, toolchain)
 
 
+def _normalize_build_names(manifest: dict) -> None:
+    """Give unnamed build jobs their index as name, as `_prepare` does.
+
+    Every later stage addresses a job's workspace by `job['name']`, so the
+    default must be materialized in the manifest rather than re-derived.
+    Malformed jobs are left untouched for `_prepare` to reject.
+    """
+    builds = manifest.get('builds', [])
+    if not isinstance(builds, list):
+        return
+    for index, job in enumerate(builds):
+        if not isinstance(job, dict):
+            continue
+        name = job.get('name', index)
+        if isinstance(name, (str, int)) and not isinstance(name, bool):
+            job['name'] = str(name)
+
+
 def load_manifest(path: Path, output: Path, mirror_cache: Path | None = None):
     from .elf import ELF
 
@@ -417,25 +450,31 @@ def load_manifest(path: Path, output: Path, mirror_cache: Path | None = None):
     rows = data.get('samples')
     if not isinstance(rows, list) or not rows:
         raise ValueError('samples must be a nonempty list')
+    # Validate every sample row *before* running (possibly 30-minute) builds.
+    ids = set()
     for row in rows:
         if not isinstance(row, dict) or not isinstance(row.get('id'),
                                                        str) or not row['id']:
             raise ValueError('each sample requires a nonempty string id')
+        name = row['id']
+        if name in ids:
+            raise ValueError('duplicate sample id: ' + name)
+        ids.add(name)
+        if row.get('label') not in ('affected', 'fixed', 'unrelated'):
+            raise ValueError('unknown label for ' + name)
+        if row.get('split') not in ('train', 'holdout', 'regression', 'dev'):
+            raise ValueError('unknown split for ' + name)
+    for label in ('affected', 'fixed'):
+        if not any(r['label'] == label and r['split'] == 'train' for r in rows):
+            raise ValueError(f'at least one train {label} sample required')
+    _normalize_build_names(data)
     roots = path.parent
     work = output / 'work'
     work.mkdir(parents=True, exist_ok=True)
     _prepare(data, roots, work, mirror_cache=mirror_cache)
     samples = []
-    ids = set()
-    for row in data['samples']:
+    for row in rows:
         name = row['id']
-        if name in ids:
-            raise ValueError('duplicate sample id: ' + name)
-        ids.add(name)
-        if row['label'] not in ('affected', 'fixed', 'unrelated'):
-            raise ValueError('unknown label for ' + name)
-        if row['split'] not in ('train', 'holdout', 'regression', 'dev'):
-            raise ValueError('unknown split for ' + name)
         p = acquire(row, roots, work)
         obj = ELF(p)
         samples.append(
@@ -445,10 +484,6 @@ def load_manifest(path: Path, output: Path, mirror_cache: Path | None = None):
                    row.get('origin', 'unknown'), {
                        k: v for k, v in row.items() if k not in ('path', 'glob')
                    }, obj))
-    if not any(s.label == 'affected' and s.split == 'train' for s in samples):
-        raise ValueError('at least one train affected sample required')
-    if not any(s.label == 'fixed' and s.split == 'train' for s in samples):
-        raise ValueError('at least one train fixed sample required')
     return data, samples
 
 
@@ -515,20 +550,26 @@ def select(samples, cfg, symbols):
         'accepted': 0
     }
     for sample in positives:
-        decoded = disassemble(sample.path, symbols,
-                              int(cfg.get('max_instructions', 25000)))
-        windows = list(
-            normalized_windows(decoded, cfg.get('min_instructions', 6),
-                               cfg.get('max_instructions_per_window', 15),
-                               cfg.get('min_bytes',
-                                       28), cfg.get('max_bytes', 96),
-                               cfg.get('min_fixed', 24)))
+        max_instructions = int(cfg.get('max_instructions', 25000))
+        max_candidates = int(cfg.get('max_candidates_per_sample', 50000))
+        decoded = disassemble(sample.path, symbols, max_instructions)
+        stream = normalized_windows(decoded, cfg.get('min_instructions', 6),
+                                    cfg.get('max_instructions_per_window', 15),
+                                    cfg.get('min_bytes', 28),
+                                    cfg.get('max_bytes', 96),
+                                    cfg.get('min_fixed', 24))
+        # Keep only the first `max_candidates` windows in memory, but still
+        # count the rest so the report states exactly what was dropped.
+        windows = list(islice(stream, max_candidates))
+        total_windows = len(windows) + sum(1 for _ in stream)
         stats['extracted'][sample.id] = {
             'instructions': len(decoded),
-            'candidate_windows': len(windows)
+            'candidate_windows': total_windows
         }
-        if len(windows) > int(cfg.get('max_candidates_per_sample', 50000)):
-            windows = windows[:int(cfg.get('max_candidates_per_sample', 50000))]
+        if len(decoded) >= max_instructions:
+            # The disassembler stops silently at its cap: say so.
+            stats.setdefault('instruction_truncated', []).append(sample.id)
+        if total_windows > max_candidates:
             stats['candidate_truncated'] = True
         for pat, offset, n in windows:
             key = pat.to_hex()
@@ -582,28 +623,13 @@ def scan_patterns(patterns, sample: Sample):
     return findings
 
 
-def yara_text(cve: str, rules: list[Pattern]):
-    name = cve.replace('-', '_')
-    result = [
-        f'rule {name}_ELF64_x86_64 {{', '  meta:', f'    cve = "{cve}"',
-        '    format = "ELF64"', '    arch = "x86_64"',
-        '    status = "experimental"', '  strings:'
-    ]
-    for i, pat in enumerate(rules):
-        result.append(f'    $v{i} = {{ {pat.to_hex()} }}')
-    result.extend([
-        '  condition:',
-        '    uint32(0) == 0x464c457f and uint8(4) == 2 and uint16(18) == 0x3e and any of them',
-        '}'
-    ])
-    return '\n'.join(result) + '\n'
-
-
-def _validate(samples, selected):
+def _validate(samples, selected, reference=None):
+    """Classify every sample; `reference` maps sample id -> scan_patterns()."""
     patterns = [c.pattern for c, _ in selected]
     results = []
     for s in samples:
-        matches = scan_patterns(patterns, s)
+        matches = (reference[s.id] if reference is not None else scan_patterns(
+            patterns, s))
         expected = s.label == 'affected'
         classification = ('TP' if expected else 'FP') if matches else (
             'FN' if expected else 'TN')
@@ -626,8 +652,15 @@ def _validate(samples, selected):
     return results
 
 
-def validate_yara_x(cve: str, patterns: list[Pattern], samples: list[Sample]):
-    """Compare native YARA-X with independent reference matcher on ELF code ranges."""
+def validate_yara_x(cve: str,
+                    patterns: list[Pattern],
+                    samples: list[Sample],
+                    reference: dict | None = None):
+    """Compare native YARA-X with independent reference matcher on ELF code ranges.
+
+    `reference` optionally supplies precomputed `scan_patterns` results keyed by
+    sample id so the reference matcher is not run twice per sample.
+    """
     if not patterns:
         return {
             'status': 'NO_PATTERNS',
@@ -664,18 +697,8 @@ def validate_yara_x(cve: str, patterns: list[Pattern], samples: list[Sample]):
             }],
         }])
         scanner = YaraXScanner.compile(source)
-    except RuntimeError as e:
-        if 'not installed' in str(e).lower() or 'required' in str(e).lower():
-            return {
-                'status': 'NOT_INSTALLED',
-                'message': str(e),
-                'mismatches': []
-            }
-        return {
-            'status': 'COMPILATION_FAILED',
-            'message': repr(e),
-            'mismatches': []
-        }
+    except YaraXUnavailable as e:
+        return {'status': 'NOT_INSTALLED', 'message': str(e), 'mismatches': []}
     except Exception as e:
         return {
             'status': 'COMPILATION_FAILED',
@@ -688,8 +711,9 @@ def validate_yara_x(cve: str, patterns: list[Pattern], samples: list[Sample]):
             outcome = scanner.scan(sample.path)
             actual = {(int(x['pattern'].removeprefix('$v')), x['file_offset'])
                       for x in outcome['matches']}
-            expected = {(x['rule'], x['file_offset'])
-                        for x in scan_patterns(patterns, sample)}
+            findings = (reference[sample.id] if reference is not None else
+                        scan_patterns(patterns, sample))
+            expected = {(x['rule'], x['file_offset']) for x in findings}
             if actual != expected:
                 mismatches.append({
                     'id': sample.id,
@@ -706,6 +730,26 @@ def validate_yara_x(cve: str, patterns: list[Pattern], samples: list[Sample]):
     }
 
 
+def _build_folder(output: Path, job: dict) -> Path:
+    return output / 'work' / ('build-' + str(job['name']))
+
+
+def _read_json_if_file(path: Path):
+    return json.loads(path.read_text()) if path.is_file() else None
+
+
+def _build_evidence(folder: Path) -> dict:
+    """Provenance records a build job left in its workspace (None if absent)."""
+    return {
+        'source':
+            json.loads((folder / 'source-provenance.json').read_text()),
+        'toolchain':
+            _read_json_if_file(folder / 'toolchain-provenance.json'),
+        'build_provenance':
+            _read_json_if_file(folder / 'build-provenance.json'),
+    }
+
+
 def run(manifest: Path,
         output: Path,
         store: Path | None = None,
@@ -713,6 +757,7 @@ def run(manifest: Path,
     output.mkdir(parents=True, exist_ok=True)
     spec, samples = load_manifest(manifest, output, mirror_cache=mirror_cache)
     stored = []
+    builds = spec.get('builds', [])
     if store:
         cas = ArtifactStore(store)
         for sample in samples:
@@ -724,28 +769,13 @@ def run(manifest: Path,
                 'origin': sample.origin,
                 'provenance': sample.provenance
             }
-            for job in spec.get('builds', []):
-                folder = output / 'work' / ('build-' + job['name'])
+            for job in builds:
+                folder = _build_folder(output, job)
                 if sample.path.is_relative_to(folder.resolve()):
-                    provenance_file = folder / 'source-provenance.json'
                     metadata['build'] = {
-                        'job':
-                            job['name'],
-                        'profile':
-                            job.get('profile', {}),
-                        'source':
-                            json.loads(provenance_file.read_text()),
-                        'toolchain':
-                            json.loads(
-                                (folder /
-                                 'toolchain-provenance.json').read_text()) if
-                            (folder /
-                             'toolchain-provenance.json').is_file() else None,
-                        'build_provenance':
-                            json.loads((folder /
-                                        'build-provenance.json').read_text()) if
-                            (folder /
-                             'build-provenance.json').is_file() else None
+                        'job': job['name'],
+                        'profile': job.get('profile', {}),
+                        **_build_evidence(folder)
                     }
                     break
             stored.append(
@@ -755,9 +785,8 @@ def run(manifest: Path,
                         metadata=metadata))
         # Optional complete build archive, not just the objects used for mining.
         # Exact duplicate binary files share the same SHA-256 blob across CVEs.
-        for job in spec.get('builds', []):
-            folder = output / 'work' / ('build-' + job['name'])
-            provenance_file = folder / 'source-provenance.json'
+        for job in builds:
+            folder = _build_folder(output, job)
             for pattern in job.get('artifacts', []):
                 if Path(pattern).is_absolute() or '..' in Path(pattern).parts:
                     raise ValueError('unsafe artifact glob: ' + pattern)
@@ -765,45 +794,29 @@ def run(manifest: Path,
                     if not artifact.is_file() or not artifact.resolve(
                     ).is_relative_to(folder.resolve()):
                         continue
-                    specimen_id = 'build-' + job['name'] + '-' + artifact.name
                     stored.append(
-                        cas.add(
-                            artifact,
-                            cve=spec['cve'],
-                            specimen_id=specimen_id,
-                            metadata={
-                                'role': 'build_artifact',
-                                'state': job.get('state'),
-                                'build': {
-                                    'job':
-                                        job['name'],
-                                    'profile':
-                                        job.get('profile', {}),
-                                    'source':
-                                        json.loads(provenance_file.read_text()),
-                                    'toolchain':
-                                        json.loads((folder /
-                                                    'toolchain-provenance.json'
-                                                   ).read_text()) if
-                                        (folder /
-                                         'toolchain-provenance.json').is_file()
-                                        else None,
-                                    'build_provenance':
-                                        json.loads(
-                                            (folder / 'build-provenance.json'
-                                            ).read_text()) if
-                                        (folder /
-                                         'build-provenance.json').is_file() else
-                                        None
-                                }
-                            }))
+                        cas.add(artifact,
+                                cve=spec['cve'],
+                                specimen_id='build-' + job['name'] + '-' +
+                                artifact.name,
+                                metadata={
+                                    'role': 'build_artifact',
+                                    'state': job.get('state'),
+                                    'build': {
+                                        'job': job['name'],
+                                        'profile': job.get('profile', {}),
+                                        **_build_evidence(folder)
+                                    }
+                                }))
     symbols = spec.get('hints', {}).get('symbols')
     cfg = spec.get('mining', {})
     selected, stats = select(samples, cfg, symbols)
     patterns = [c.pattern for c, _ in selected]
-    results = _validate(samples, selected)
-    yara_validation = validate_yara_x(spec['cve'], patterns,
-                                      samples) if patterns else {
+    # The reference matcher runs once per sample and feeds both consumers.
+    reference = {s.id: scan_patterns(patterns, s) for s in samples}
+    results = _validate(samples, selected, reference)
+    yara_validation = validate_yara_x(spec['cve'], patterns, samples,
+                                      reference) if patterns else {
                                           'status': 'NO_PATTERNS',
                                           'mismatches': []
                                       }
@@ -843,28 +856,13 @@ def run(manifest: Path,
     else:
         status = 'VALIDATED_ON_GIVEN_CORPUS'
     source_builds = []
-    for job in spec.get('builds', []):
-        f = output / 'work' / ('build-' +
-                               str(job['name'])) / 'source-provenance.json'
-        if f.is_file():
+    for job in builds:
+        folder = _build_folder(output, job)
+        if (folder / 'source-provenance.json').is_file():
             source_builds.append({
-                'name':
-                    job['name'],
-                'profile':
-                    job.get('profile', {}),
-                'source':
-                    json.loads(f.read_text()),
-                'toolchain':
-                    json.loads(
-                        (f.parent / 'toolchain-provenance.json').read_text()) if
-                    (f.parent /
-                     'toolchain-provenance.json').is_file() else None,
-                'build_provenance':
-                    json.loads(
-                        (f.parent / 'build-provenance.json').read_text()) if
-                    (f.parent / 'build-provenance.json').is_file() else None,
-                'commands':
-                    job.get('commands', [])
+                'name': job['name'],
+                'profile': job.get('profile', {}),
+                **_build_evidence(folder), 'commands': job.get('commands', [])
             })
     out_rules = []
     for i, (c, cover) in enumerate(selected):

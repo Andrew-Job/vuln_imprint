@@ -96,6 +96,25 @@ GitHub workflow settings.
 For compiler research lanes, versions, provenance and independent holdout
 requirements, see [Toolchain matrix](TOOLCHAIN_MATRIX.md).
 
+## Mask research tools
+
+`tools.debian_corpus`, `tools.patch_map` and `tools.mask_miner` implement the
+[Debian binary route](CREATING_AND_VALIDATING_CVE_MASKS.md#3a-propose-candidates-with-toolsmask_miner)
+for creating masks. They need Python 3.12 with the pinned Factory
+requirements, GNU binutils (`readelf`), the authenticated GitHub CLI (`gh`) and
+HTTPS access to `snapshot.debian.org`, `api.osv.dev` and `api.github.com`.
+Downloads are cached below the directory passed as `--cache`; keep it inside
+the ignored `work/` directory. Cached packages are verified on every use and
+can be deleted and fetched again. When a corporate TLS inspector requires a
+custom CA bundle, set `SSL_CERT_FILE` for Python; the miner removes it from the
+environment of `gh`, which uses the system trust store.
+
+The unit tests in `tests/test_mask_tools.py` build real x86-64 ELF objects with
+`clang --target=x86_64-linux-gnu` or native `gcc` and exercise dpkg version
+ordering, `.deb` unpacking, archive verification, patch parsing, DWARF function
+mapping and end-to-end window mining. CI additionally runs
+`python -m bandit -r factory tools scripts -ll -ii`.
+
 ## Security and release boundaries
 
 The release workflow assembles production-channel records from the

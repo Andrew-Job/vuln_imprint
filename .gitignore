@@ -13,6 +13,7 @@ dist/
 native-install/
 reviewed_cases/
 specimens/
+work/
 db/
 toolchain-matrix.json
 

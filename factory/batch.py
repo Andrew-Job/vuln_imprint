@@ -75,6 +75,11 @@ def freeze_manifest(source: Path,
     return data
 
 
+def _write_partial(output: Path, entries: list) -> None:
+    (output / 'batch-status.partial.json'
+    ).write_text(json.dumps({'entries': entries}, indent=2) + '\n')
+
+
 def batch_run(catalog: Path,
               output: Path,
               store: Path | None = None,
@@ -103,6 +108,7 @@ def batch_run(catalog: Path,
             result.update(status='BLOCKED_SOURCE_ACQUISITION',
                           error=f'{type(exc).__name__}: {exc}')
             entries.append(result)
+            _write_partial(output, entries)
             continue
         try:
             target = output / 'cases' / cve
@@ -110,14 +116,19 @@ def batch_run(catalog: Path,
                          target,
                          store=store,
                          mirror_cache=output / "git-mirrors")
-            result.update(
-                status=report['status'],
-                yara_x=report['yara_x_validation']['status'],
-                metrics=report['metrics'],
-                selected_rules=sum(
-                    len(record['rules']) for record in json.loads((
-                        target / 'pack.json').read_text())['records']),
-                report=str((target / 'report.json').relative_to(output)))
+            # A NO_SIGNATURE run deliberately leaves no pack.json behind; that
+            # is a valid outcome, not a build failure.
+            pack_file = target / 'pack.json'
+            selected_rules = (sum(
+                len(record['rules'])
+                for record in json.loads(pack_file.read_text())['records'])
+                              if pack_file.is_file() else 0)
+            result.update(status=report['status'],
+                          yara_x=report['yara_x_validation']['status'],
+                          metrics=report['metrics'],
+                          selected_rules=selected_rules,
+                          report=str(
+                              (target / 'report.json').relative_to(output)))
             if result['status'] not in ('NO_SIGNATURE', 'QUALITY_REJECTED'):
                 completed.append(target)
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired,
@@ -125,9 +136,14 @@ def batch_run(catalog: Path,
                 tarfile.TarError, zipfile.BadZipFile) as exc:
             result.update(status='BLOCKED_BUILD_OR_ANALYSIS',
                           error=f'{type(exc).__name__}: {exc}')
+        except Exception as exc:  # noqa: BLE001 - isolate one CVE's failure
+            # Third-party parsers (pyelftools, Capstone, YARA-X) raise their
+            # own exception types. One bad CVE must be recorded as blocked and
+            # must not abort the whole batch and discard completed work.
+            result.update(status='BLOCKED_BUILD_OR_ANALYSIS',
+                          error=f'{type(exc).__name__}: {exc}')
         entries.append(result)
-        (output / 'batch-status.partial.json'
-        ).write_text(json.dumps({'entries': entries}, indent=2) + '\n')
+        _write_partial(output, entries)
     dbdir = output / 'database'
     dbindex = merge_packs(completed, dbdir, channel=channel)
     native = {'status': 'NOT_ATTEMPTED'}

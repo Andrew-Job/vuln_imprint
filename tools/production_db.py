@@ -7,7 +7,6 @@ is independently identified; test records never enter the production DB.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import re
 import shutil
@@ -17,6 +16,7 @@ from collections import Counter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from factory.hashing import sha256_file
 from factory.signature_identity import record_sha256, SUPPORTED_PLATFORM
 
 CVE = re.compile(r'CVE-\d{4}-\d{4,}\Z')
@@ -35,9 +35,7 @@ class ReleaseRejected(ValueError):
     pass
 
 
-def sha256(path: Path) -> str:
-    with Path(path).open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+sha256 = sha256_file
 
 
 def write_json(path: Path, obj: dict) -> None:

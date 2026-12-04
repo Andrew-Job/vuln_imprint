@@ -1,14 +1,9 @@
 """Independent CVE holdout isolation, without relying on declared names alone."""
 from __future__ import annotations
 
-import hashlib
-from pathlib import Path
 from typing import Iterable
 
-
-def sha256(path: Path) -> str:
-    with Path(path).open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+from .hashing import sha256_file as sha256
 
 
 def is_independent_holdout(samples: Iterable) -> bool:

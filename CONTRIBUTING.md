@@ -72,7 +72,9 @@ The channel determines packaging, not correctness or approval status.
 ### Add a machine-code record
 
 Follow [Creating and validating CVE masks](docs/CREATING_AND_VALIDATING_CVE_MASKS.md).
-Submit the CVE-owned `pack.json`, `rules-exec.yar` and sample evidence in your
+For Debian-packaged C libraries, `tools.mask_miner` proposes candidates from an
+affected/fixed build pair; every candidate is reviewed against the upstream
+hunk. Submit the CVE-owned `pack.json`, `rules-exec.yar` and sample evidence in your
 pull request. GitHub Actions runs the project checks on the PR; the maintainer
 reviews the results before merging.
 

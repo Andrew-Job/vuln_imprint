@@ -58,7 +58,7 @@ artifacts for its exact coverage rather than relying on a static count in
 this document.
 
 Production signatures include CVE-specific source references, binary sample
-digests, observed offsets and coverage limitations in their source records.
+digests, observed offsets and coverage scope in their source records.
 Detailed specimen matrices remain part of the review process, not the product
 documentation.
 

@@ -5,18 +5,15 @@ of the CVE's patch state. It is rechecked locally before Factory ingestion.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 from pathlib import Path
 
+from .hashing import sha256_file
 from .toolchains import probe_compiler, ToolchainMismatch
 
 ARTIFACTS = ('module.o', 'libcomponent.a', 'host_0', 'host_1')
 
-
-def file_digest(path: Path) -> str:
-    with Path(path).open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+file_digest = sha256_file
 
 
 def write_record(directory: Path, toolchain: dict,

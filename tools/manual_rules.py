@@ -55,7 +55,8 @@ def initialize(cve: str,
                out: Path,
                *,
                record_key: str = 'default',
-               channel: str = 'test') -> dict:
+               channel: str = 'test',
+               notes: str | None = None) -> dict:
     if not isinstance(cve, str) or not CVE.fullmatch(cve):
         raise ReleaseRejected('invalid CVE identifier')
     if channel not in ('test', 'production'):
@@ -105,6 +106,7 @@ def initialize(cve: str,
             'rules':
                 entries,
             'notes':
+                notes or
                 'Manual machine-code record; correctness is evaluated separately.',
         }],
     }
@@ -134,6 +136,8 @@ def main(argv=None) -> int:
     init.add_argument('--channel',
                       choices=('test', 'production'),
                       default='test')
+    init.add_argument('--notes',
+                      help='fix reference, sample digests, limitations')
     init.add_argument('--output', type=Path, required=True)
     lint = sub.add_parser('lint')
     lint.add_argument('--directory', type=Path, required=True)
@@ -144,7 +148,8 @@ def main(argv=None) -> int:
                               args.hex,
                               args.output,
                               record_key=args.record_key,
-                              channel=args.channel)
+                              channel=args.channel,
+                              notes=args.notes)
         else:
             pack = json.loads((args.directory / 'pack.json').read_text())
             check_manual_source(pack,

@@ -6,11 +6,12 @@ expected_version to require an exact match. Never infer version from 'gcc'.
 """
 from __future__ import annotations
 
-import hashlib
 import re
 import shutil
 import subprocess
 from pathlib import Path
+
+from .hashing import sha256_file
 
 COMPILER_NAME = re.compile(r'(gcc|clang)(?:-([0-9]+))?\Z')
 VERSION = re.compile(r'\d+(?:\.\d+){1,3}')
@@ -29,9 +30,7 @@ def _output(*args: str) -> str:
                           timeout=20).stdout.strip()
 
 
-def _digest(path: Path) -> str:
-    with path.open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+_digest = sha256_file
 
 
 def probe_compiler(name: str,

@@ -57,7 +57,8 @@ reviewed, reproduced and improved independently.
 - **Signature database:** stores CVE-owned records, each with its own identity,
   platform profile and alternative machine-code patterns.
 - **Signature Factory:** supports source provenance, compiler-aware research,
-  disassembly, pattern generation and validation.
+  candidate mining from affected/fixed Debian binary pairs, disassembly,
+  pattern generation and validation.
 
 The [CVE source tree](signatures/README.md) contains the maintained records.
 The compiled database accompanying each release is the authoritative catalog
