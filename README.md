@@ -9,22 +9,22 @@ signature record, machine-code pattern and original file offset.
 
 The native Scanner and its compiled production signature database are
 distributed together. This repository also contains the Signature Factory and
-source records used to research, validate and contribute detections.
+source records for creating, validating and contributing detections.
 
 [Quick start](#quick-start) ·
+[Usage guide](docs/USAGE.md) ·
 [Create a CVE signature](docs/CREATING_AND_VALIDATING_CVE_MASKS.md) ·
 [Contribute a CVE](https://github.com/Andrew-Job/vuln_imprint/issues/new?template=cve_signature.yml) ·
 [Release versioning](docs/VERSIONING.md)
 
 ## Quick start
 
-From the repository's **Releases** section, download these four assets
+From the repository's **Releases** section, download these three assets
 for the Linux x86-64 package into the same directory:
 
 - `vulnimprint-linux-x86_64.tar.gz`
 - `SHA256SUMS`
 - `SBOM.spdx.json`
-- `release-contents.json`
 
 On a compatible Linux x86-64 system, verify and extract the archive, then run:
 
@@ -39,6 +39,9 @@ The example scans the native scanner executable included in the archive.
 Replace its path with a binary you want to inspect, or use `--recursive` to
 scan a directory. Findings are returned as JSON. The distributed scanner
 and signature database do not require a separate Factory installation.
+
+For scanning container images, reading reports and CI use, see the
+[Usage guide](docs/USAGE.md).
 
 The Linux Scanner supports ELF64 x86-64 (System V AMD64 ABI),
 including `ET_REL`, `ET_EXEC` and `ET_DYN`. The Linux package requires a
@@ -57,8 +60,8 @@ reviewed, reproduced and improved independently.
 - **Signature database:** stores CVE-owned records, each with its own identity,
   platform profile and alternative machine-code patterns.
 - **Signature Factory:** supports candidate mining from affected/fixed Debian
-  binary pairs, disassembly, mask generation and screening on real ELF
-  controls.
+  and Ubuntu binary packages, containerized multi-compiler source builds,
+  disassembly, mask generation and screening on real ELF controls.
 
 The [CVE source tree](signatures/README.md) contains the maintained records.
 The compiled database accompanying each release is the authoritative catalog
@@ -71,7 +74,7 @@ pipeline.
 **Know a CVE we should detect?**
 [Propose a signature or report a missing match](https://github.com/Andrew-Job/vuln_imprint/issues/new?template=cve_signature.yml).
 A CVE identifier, public reference or reproducible binary test is enough to
-start a discussion; a finished machine-code signature is not required.
+open an issue; a finished machine-code signature is not required.
 
 To create a machine-code signature, follow the
 [step-by-step CVE guide](docs/CREATING_AND_VALIDATING_CVE_MASKS.md).
@@ -86,7 +89,7 @@ Pull requests are reviewed by the maintainer.
 ## Development
 
 The Scanner is implemented in C++20 with the official YARA-X C API. The
-Python Signature Factory supports the research and validation workflow.
+Python Signature Factory generates and validates candidate masks.
 CVE-owned source records are maintained in Git and assembled into the
 compiled database distributed with each release.
 

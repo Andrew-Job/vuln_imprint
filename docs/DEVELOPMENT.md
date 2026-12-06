@@ -46,50 +46,50 @@ make format
 make format-check
 ```
 
-The Makefile calls `clang-format` and `yapf` executables directly, not
-`python -m yapf`. Neither target formats `external/` submodules or generated
-databases. A formatting run does not establish test or CI success.
+Formatting targets apply only to first-party C++ and Python source files.
 
 ## Functional verification
 
 ```bash
 make test
+# After the native build:
 make test-native
-python -m scripts.check_cve_source_tree
-python -m tools.production_db assemble --signatures signatures \
-  --channel test --output build/db-test \
-  --scanner build/scanner/vulnimprint-scan
-python -m tools.production_db verify --database build/db-test \
-  --scanner build/scanner/vulnimprint-scan
 ```
 
 `make test` executes first-party Python functionality, database and packaging
-tests. `make test-native` additionally executes integration tests requiring
-the native ELFIO adapter. A skipped
-mandatory test is an error. The YARA-X C API smoke test is separately
-executed by `bootstrap_yarax.sh` and by native CI.
+tests. `make test-native` also runs native integration tests. Missing required
+dependencies and skipped tests are errors. `bootstrap_yarax.sh` runs the
+YARA-X C API smoke test.
 
-Native CI compiles and scans a generated ELF using the actual production CVE
-rules to verify record identifiers, pattern offsets and executable-range
-selection. This verifies the adapter and concrete database content, not
-whether those patterns distinguish affected from fixed third-party binaries.
-The signature-source check validates production rule syntax and recorded
-machine-code anchors. CVE-specific fix references, verified sample digests,
-match offsets and scope limits are recorded with production signatures.
+CI checks source records, formatting, security lint and functional tests.
+The native job compiles the production database and a test database only if
+test-channel records exist. Native CI scans generated ELF fixtures for every
+production pattern to verify record identifiers, offsets and executable-range
+selection. The same bytes in a non-executable section must produce no findings.
+These fixtures test matching mechanics, not CVE detection accuracy.
+The signature-source check validates the record structure and canonical YARA
+source. It does not establish machine-code anchors or sample labels. Record
+CVE-specific fix references, verified sample digests, match offsets and scope
+limits with new or modified production signatures.
 
 Install `requirements-coverage.txt` to collect coverage locally with
 `make test-coverage`. Coverage percentages do not establish CVE accuracy.
 Tests exercise VulnImprint behavior and failure modes, not dependencies or
 GitHub workflow settings.
 
-## Mask research tools
+## Signature Factory
 
-`tools.mask_miner` proposes masks from Debian affected/fixed binary pairs; see
-[Creating and validating CVE masks](CREATING_AND_VALIDATING_CVE_MASKS.md#3a-propose-candidates-with-toolsmask_miner).
+`tools.mask_miner` proposes masks from affected/fixed Debian or Ubuntu
+packages or source builds; see
+[Creating and validating CVE masks](CREATING_AND_VALIDATING_CVE_MASKS.md).
 It needs the Factory requirements, GNU binutils (`readelf`), the authenticated
-GitHub CLI (`gh`) and HTTPS access to `snapshot.debian.org`, `api.osv.dev` and
-`api.github.com`. Keep its `--cache` directory inside the ignored `work/`
-directory. If your network requires a custom CA bundle, set `SSL_CERT_FILE`.
+GitHub CLI (`gh`) and HTTPS access to OSV, GitHub and the selected package and
+debug-symbol archives. Ubuntu package mining also uses APT, the Ubuntu archive
+keyring and `dpkg-deb` with zstd support. `tools.source_build` additionally needs Docker, an
+unprivileged user and locally provisioned compiler images. It pins the image
+IDs and runs every source build without network access. Keep the `--cache`
+directory inside the ignored `.work/` directory. If your network requires a
+custom CA bundle, set `SSL_CERT_FILE`.
 
 ## Security and release boundaries
 
@@ -98,11 +98,12 @@ Git-tracked `signatures/` tree and packages the statically linked Scanner
 and database together. The Scanner does not carry a YARA-X `.so` dependency;
 system runtime libraries may remain dynamically linked.
 
-Publishing requires a verified build and artifact attestations. GitHub
-branch, tag and environment protections are configured by repository
-administrators rather than rechecked by workflow scripts. The database
-inclusion channel is not an accuracy or exploitability grade.
+Publishing requires a verified build and artifact attestations. Before merging
+a PR that adds or changes machine-code detections, reproduce the independent
+native validation described in the [CVE guide](CREATING_AND_VALIDATING_CVE_MASKS.md).
+Configure GitHub branch, tag and production environment protections in the
+repository settings.
 
-Run research tools that download and unpack third-party packages in disposable
+Run Factory tools that download and unpack third-party packages in disposable
 environments without secrets, publication credentials or privileged host
 mounts.

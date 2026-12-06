@@ -22,10 +22,8 @@ RECORD_KEYS = frozenset({
     "channel",
     "source_type",
     "platform",
-    "supported_profiles",
     "rules",
-    "scope",
-    "hints",
+    "fixed_rules",
     "notes",
 })
 

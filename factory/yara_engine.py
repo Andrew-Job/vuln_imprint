@@ -2,19 +2,25 @@
 from __future__ import annotations
 
 from .patterns import HEX_PATTERN
-from .signature_identity import (CHANNELS, cve_pack_records,
-                                 is_supported_platform)
+from .signature_identity import cve_pack_records, is_supported_platform
 
 
-def source_from_packs(packs: list[dict], *, channels=None) -> str:
-    """Render deterministic YARA rules; each record belongs to one CVE only.
+def _normalized_patterns(cve: str, record_id: str, rules: object,
+                         kind: str) -> list[str]:
+    """Validated, upper-cased hex of a record's pattern list."""
+    if not isinstance(rules, list) or not rules:
+        raise ValueError(f"{cve}/{record_id}: {kind} pattern collection")
+    normalized = []
+    for rule in rules:
+        pattern = rule.get("hex") if isinstance(rule, dict) else None
+        if not isinstance(pattern, str) or not HEX_PATTERN.fullmatch(pattern):
+            raise ValueError(f"{cve}/{record_id}: invalid hexadecimal pattern")
+        normalized.append(" ".join(pattern.upper().split()))
+    return normalized
 
-    ``channels=None`` renders every record. A production database includes only
-    production records; a test database may include both channels.
-    """
-    selected_channels = None if channels is None else set(channels)
-    if selected_channels is not None and not selected_channels <= CHANNELS:
-        raise ValueError("unsupported database channel")
+
+def source_from_packs(packs: list[dict]) -> str:
+    """Render deterministic YARA rules for the supplied CVE records."""
     output = []
     seen = set()
     ordered = sorted(packs, key=lambda item: item.get("cve", ""))
@@ -28,21 +34,13 @@ def source_from_packs(packs: list[dict], *, channels=None) -> str:
                     f"duplicate database record identifier: {record_id}")
             seen.add(record_id)
             channel = record["channel"]
-            if selected_channels is not None and channel not in selected_channels:
-                continue
             if not is_supported_platform(record.get("platform")):
                 raise ValueError(f"{cve}/{record_id}: unsupported ELF platform")
-            patterns = record.get("rules")
-            if not isinstance(patterns, list) or not patterns:
-                raise ValueError(f"{cve}/{record_id}: empty pattern collection")
-            normalized = []
-            for rule in patterns:
-                pattern = rule.get("hex") if isinstance(rule, dict) else None
-                if not isinstance(pattern,
-                                  str) or not HEX_PATTERN.fullmatch(pattern):
-                    raise ValueError(
-                        f"{cve}/{record_id}: invalid hexadecimal pattern")
-                normalized.append(" ".join(pattern.upper().split()))
+            vulnerable = _normalized_patterns(cve, record_id,
+                                              record.get("rules"), "empty")
+            fixed = (_normalized_patterns(cve, record_id, record["fixed_rules"],
+                                          "empty fixed")
+                     if "fixed_rules" in record else [])
             output.extend([
                 f"rule {record_id} {{",
                 "  meta:",
@@ -50,7 +48,13 @@ def source_from_packs(packs: list[dict], *, channels=None) -> str:
                 f'    channel = "{channel}"',
                 "  strings:",
             ])
-            for index, pattern in enumerate(normalized):
+            for index, pattern in enumerate(vulnerable):
                 output.append(f"    $v{index} = {{ {pattern} }}")
-            output.extend(["  condition:", "    any of them", "}"])
+            for index, pattern in enumerate(fixed):
+                output.append(f"    $f{index} = {{ {pattern} }}")
+            # Test-channel diagnostic only: a range-wide veto cannot establish
+            # that a separate vulnerable copy is absent.
+            condition = ("any of ($v*) and not any of ($f*)"
+                         if fixed else "any of them")
+            output.extend(["  condition:", f"    {condition}", "}"])
     return "\n".join(output) + ("\n" if output else "")

@@ -14,7 +14,7 @@ body:
     attributes:
       label: Contribution type
       options:
-        - New CVE signature or research case
+        - New CVE signature or proposal
         - Additional pattern / compiler profile
         - Expected detection missing
         - Unexpected match / potential false positive
@@ -25,7 +25,7 @@ body:
     attributes:
       label: Affected component and evidence
       description: Describe affected/fixed builds, machine-code pattern, references, compiler/ABI and reproduction where available.
-      placeholder: Include public references and reproducible steps; incomplete research is welcome.
+      placeholder: Include public references and any available reproduction steps.
     validations:
       required: true
   - type: textarea

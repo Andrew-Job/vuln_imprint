@@ -10,8 +10,7 @@ Describe the affected first-party component or CVE and explain the change.
 - [ ] Reused byte patterns have separate CVE-owned records
 - [ ] `pack.json` and `rules-exec.yar` are consistent
 - [ ] Pattern bytes, lengths and fixed-byte counts are correct
-- [ ] Research-only CVEs retain `research.json` when no machine record exists
-- [ ] Native YARA-X test database compilation and verification pass
+- [ ] New or changed production masks pass native validation on affected, fixed and unrelated binaries
 - [ ] No third-party specimen binaries, generated releases or secrets in Git
 
 ## Verification

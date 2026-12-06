@@ -1,0 +1,15 @@
+{
+  "name": "cjson",
+  "repository": "DaveGamble/cJSON",
+  "build": [
+    "cmake -S . -B build -DCMAKE_BUILD_TYPE=None -DCMAKE_C_COMPILER=\"$CC\" -DCMAKE_C_FLAGS=\"$CFLAGS\" -DBUILD_SHARED_LIBS=OFF -DENABLE_CJSON_TEST=OFF -DENABLE_CUSTOM_COMPILER_FLAGS=OFF -DENABLE_CJSON_UTILS=ON",
+    "cmake --build build -j4"
+  ],
+  "archives": [
+    "build/libcjson.a",
+    "build/libcjson_utils.a"
+  ],
+  "link_flags": [
+    "-lm"
+  ]
+}

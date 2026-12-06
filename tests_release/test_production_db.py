@@ -1,6 +1,5 @@
 """Offline DB integrity tests; these do not claim CVE detector correctness."""
 import json
-import tarfile
 
 import pytest
 
@@ -73,7 +72,14 @@ def dummy_db(path):
         'rules_sha256': 'b' * 64,
     }
     index = {
-        'schema_version': 2,
+        'schema_version': 3,
+        'engine': {
+            'name': 'yara-x-capi',
+            'version': '1.23.0',
+            'serialized_rules_format': 'yara-x'
+        },
+        'source_cves': [CVE],
+        'excluded_from_channel_cves': [],
         'name': 'VulnImprint DB',
         'channel': 'production',
         'profile': {
@@ -88,57 +94,29 @@ def dummy_db(path):
         'cve_count': 1,
         'entries': [record],
     }
-    report = {
-        'schema_version': 1,
-        'channel': 'production',
-        'record_count': 1,
-        'pattern_count': 1,
-        'cve_count': 1,
-        'records': [record]
-    }
     (path / 'database.yarc').write_bytes(b'not actually compiled')
     (path / 'database.yar').write_text('rule fixture {}')
     (path / 'index.json').write_text(json.dumps(index))
-    (path / 'database-report.json').write_text(json.dumps(report))
     files = {p.name: sha256_file(p) for p in path.iterdir()}
-    manifest = {
-        'schema_version': 3,
-        'artifacts': files,
-        'cve_count': 1,
-        'record_count': 1,
-        'profile': 'linux-elf64-x86_64-sysv',
-        'channel': 'production',
-        'engine': {
-            'name': 'yara-x-capi',
-            'version': '1.23.0',
-            'serialized_rules_format': 'yara-x'
-        },
-    }
-    (path / 'manifest.json').write_text(json.dumps(manifest))
     (path / 'SHA256SUMS').write_text(''.join(
         f'{digest}  {name}\n' for name, digest in sorted(files.items())))
     return path
 
 
 def _rehash_db(database):
-    manifest_path = database / 'manifest.json'
-    manifest = json.loads(manifest_path.read_text())
-    for name in manifest['artifacts']:
-        manifest['artifacts'][name] = sha256_file(database / name)
-    manifest_path.write_text(json.dumps(manifest))
+    files = ('database.yarc', 'database.yar', 'index.json')
     (database / 'SHA256SUMS').write_text(''.join(
-        f'{digest}  {name}\n'
-        for name, digest in sorted(manifest['artifacts'].items())))
+        f'{sha256_file(database / name)}  {name}\n' for name in sorted(files)))
 
 
-def test_index_channel_must_match_production_manifest(tmp_path):
+def test_production_index_rejects_test_record(tmp_path):
     database = dummy_db(tmp_path / 'db')
     index_path = database / 'index.json'
     index = json.loads(index_path.read_text())
-    index['channel'] = 'test'
+    index['entries'][0]['channel'] = 'test'
     index_path.write_text(json.dumps(index))
     _rehash_db(database)
-    with pytest.raises(ReleaseRejected, match='index version, channel'):
+    with pytest.raises(ReleaseRejected, match='identity or channel'):
         verify_release(database)
 
 
@@ -166,48 +144,3 @@ def test_forged_fixed_byte_strength_is_rejected(tmp_path):
     pack['records'][0]['rules'][0]['fixed_bytes'] = 0
     with pytest.raises(ReleaseRejected, match='weak pattern'):
         validate_source_pack(pack, source, packfile=pack_path)
-
-
-def test_release_contents_binds_embedded_database_and_download_bytes(tmp_path):
-    from tools.release_approval import make_contents, verify_contents
-
-    database = dummy_db(tmp_path / 'db')
-    product = tmp_path / 'vulnimprint-linux-x86_64.tar.gz'
-
-    def make_product(directory):
-        with tarfile.open(product, 'w:gz') as archive:
-            for file in sorted(directory.iterdir()):
-                archive.add(file,
-                            arcname='vulnimprint/share/vulnimprint/db/' +
-                            file.name)
-
-    make_product(database)
-    sbom = tmp_path / 'SBOM.spdx.json'
-    sbom.write_text('{"spdxVersion": "SPDX-2.3"}')
-    contents = make_contents(database, 'v0.1.0', 'c' * 40, [product, sbom])
-    assert [item['cve'] for item in contents['cves']] == [CVE]
-    assert contents['record_count'] == 1
-    statement_path = tmp_path / 'release-contents.json'
-    statement_path.write_text(json.dumps(contents))
-    assert verify_contents(statement_path, tmp_path)['record_count'] == 1
-
-    product.write_bytes(b'tampered')
-    with pytest.raises(ReleaseRejected, match='digest mismatch'):
-        verify_contents(statement_path, tmp_path)
-
-    other = tmp_path / 'other'
-    other.mkdir()
-    import shutil
-    shutil.copytree(database, other, dirs_exist_ok=True)
-    alt_index = json.loads((other / 'index.json').read_text())
-    alt_index['entries'][0]['rules_sha256'] = 'e' * 64
-    (other / 'index.json').write_text(json.dumps(alt_index))
-    alt_report = json.loads((other / 'database-report.json').read_text())
-    alt_report['records'] = alt_index['entries']
-    (other / 'database-report.json').write_text(json.dumps(alt_report))
-    _rehash_db(other)
-    make_product(other)
-    contents['artifacts'][product.name] = sha256_file(product)
-    statement_path.write_text(json.dumps(contents))
-    with pytest.raises(ReleaseRejected, match='does not bind embedded DB'):
-        verify_contents(statement_path, tmp_path)

@@ -36,8 +36,12 @@ GUARD_PATCH = """diff --git a/lib/process.c b/lib/process.c
 """
 
 
-def compile_object(directory: Path, filename: str, source: str) -> Path:
-    """Compile *source* to an x86-64 ELF object with DWARF, or fail."""
+def compile_object(directory: Path,
+                   filename: str,
+                   source: str,
+                   debug: bool = True,
+                   optimize: str = '-O2') -> Path:
+    """Compile *source* to an x86-64 ELF object (with DWARF by default)."""
     directory.mkdir(parents=True, exist_ok=True)
     src = directory / filename
     src.write_text(source)
@@ -45,7 +49,8 @@ def compile_object(directory: Path, filename: str, source: str) -> Path:
     errors = []
     for command in (['clang', '--target=x86_64-linux-gnu'], ['gcc']):
         proc = subprocess.run([
-            *command, '-g', '-O2', '-fno-asynchronous-unwind-tables', '-c',
+            *command, '-g' if debug else '-g0', optimize,
+            '-fno-asynchronous-unwind-tables', '-c',
             str(src), '-o',
             str(out)
         ],
@@ -72,4 +77,27 @@ def make_deb(entries: list[tuple[str, bytes]]) -> bytes:
                 '0'.ljust(6) + '100644'.ljust(8) +
                 str(len(payload)).ljust(10)).encode() + b'`\n' + payload
         out += b'\n' if len(payload) % 2 else b''
+    return out
+
+
+def make_static_library(members: list[tuple[str, bytes]]) -> bytes:
+    """A GNU ``ar`` static library: symbol table, long-name table, members."""
+
+    def entry(name: str, body: bytes) -> bytes:
+        header = (name.ljust(16) + '0'.ljust(12) + '0'.ljust(6) + '0'.ljust(6) +
+                  '100644'.ljust(8) + str(len(body)).ljust(10)).encode()
+        return header + b'`\n' + body + (b'\n' if len(body) % 2 else b'')
+
+    long_names, refs = b'', []
+    for name, _ in members:
+        if len(name) > 15:
+            refs.append(f'/{len(long_names)}')
+            long_names += name.encode() + b'/\n'
+        else:
+            refs.append(name + '/')
+    out = b'!<arch>\n' + entry('/', b'\0\0\0\0')
+    if long_names:
+        out += entry('//', long_names)
+    for ref, (_, body) in zip(refs, members):
+        out += entry(ref, body)
     return out
