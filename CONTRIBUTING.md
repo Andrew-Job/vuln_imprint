@@ -12,7 +12,7 @@ for supported targets and [Database](docs/DATABASE.md) for signature records.
 - **Grow the CVE corpus.** Propose an uncovered CVE, share a machine-code
   signature, or add implementation/compiler variants to an existing CVE.
   Include affected code, public references, disassembly or reproducible builds
-  where available. A research-only issue is a useful starting point too.
+  where available. A CVE proposal without a signature belongs in a GitHub issue.
 - **Exercise real binaries.** Try a published Scanner package on software you
   are authorized to inspect. Report missed matches, unexpected matches or
   unclear diagnostics; provide a minimal reproducible case when possible.
@@ -22,7 +22,7 @@ for supported targets and [Database](docs/DATABASE.md) for signature records.
   changing record metadata alone does not enable it. See
   [Architecture](docs/ARCHITECTURE.md).
 - **Improve implementation and documentation.** Propose focused changes to
-  tests, packaging, Factory research or scanner behavior.
+  tests, packaging, Factory or scanner behavior.
 
 For initial ideas, open a
 [GitHub issue](https://github.com/Andrew-Job/vuln_imprint/issues/new/choose).
@@ -54,10 +54,11 @@ complete rule. Do not upload confidential, proprietary or unlicensed binaries.
 
 ### Source model
 
-`signatures/CVE-YYYY-NNNN/` is the version-controlled CVE tree. A CVE may
-own multiple DB records; each record has a globally unique, stable
-`record_id` and belongs to exactly one CVE. If the same pattern is useful for
-another CVE, duplicate it into a separate record belonging to that CVE.
+Each `signatures/CVE-YYYY-NNNN/` directory contains `pack.json` and
+`rules-exec.yar`. A CVE may own multiple DB records; each record has a
+globally unique, stable `record_id` and belongs to exactly one CVE. If the same
+pattern is useful for another CVE, duplicate it into a separate record belonging
+to that CVE.
 This keeps independent CVE maintenance possible.
 
 There are exactly two database inclusion channels:

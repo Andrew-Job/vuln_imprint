@@ -23,7 +23,6 @@ from factory.signature_identity import (CHANNELS, CVE_ID, PLATFORM, RECORD_ID,
 from factory.yara_engine import source_from_packs
 
 HASH = re.compile(r'[0-9a-f]{64}\Z')
-PROFILE_ID = 'linux-elf64-x86_64-sysv'
 ENGINE = {
     'name': 'yara-x-capi',
     'version': '1.23.0',
@@ -32,8 +31,7 @@ ENGINE = {
 SOURCE_TYPES = ('manual', 'factory')
 MAX_SOURCE_BYTES = 1 << 20
 MAX_HEX_TEXT = 16384
-ARTIFACTS = ('database.yarc', 'database.yar', 'index.json',
-             'database-report.json')
+ARTIFACTS = ('database.yarc', 'database.yar', 'index.json')
 NATIVE_TIMEOUT_SECONDS = 120
 
 
@@ -63,6 +61,7 @@ def _check_pattern_metadata(where: str, rules: list[dict]) -> None:
     Hex syntax is already guaranteed by ``source_from_packs``.
     """
     ids = set()
+    patterns = set()
     for rule in rules:
         rule_id = rule.get('id')
         if not isinstance(rule_id, str) or not rule_id or rule_id in ids:
@@ -71,7 +70,11 @@ def _check_pattern_metadata(where: str, rules: list[dict]) -> None:
         text = rule['hex']
         if len(text) > MAX_HEX_TEXT:
             raise ReleaseRejected(f'{where}: invalid hex pattern')
-        tokens = text.split()
+        tokens = text.upper().split()
+        key = tuple(tokens)
+        if key in patterns:
+            raise ReleaseRejected(f'{where}: duplicate byte pattern')
+        patterns.add(key)
         fixed = sum('?' not in token for token in tokens)
         if (type(rule.get('length')) is not int or
                 type(rule.get('fixed_bytes')) is not int or
@@ -83,8 +86,8 @@ def _check_pattern_metadata(where: str, rules: list[dict]) -> None:
                 f'{where}: weak pattern, fixed bytes / length too short')
 
 
-def validate_source_pack(pack: dict, rulefile: Path, *, packfile: Path) -> None:
-    """Validate a CVE envelope, its records and its canonical YARA source."""
+def render_pack(pack: dict) -> str:
+    """Validate a CVE pack and render its canonical YARA source."""
     try:
         records = cve_pack_records(pack)  # envelope, record IDs, channels
         expected_source = source_from_packs([pack])  # platform, rules, hex
@@ -95,7 +98,17 @@ def validate_source_pack(pack: dict, rulefile: Path, *, packfile: Path) -> None:
         where = f"{cve}/{record['record_id']}"
         if record.get('source_type') not in SOURCE_TYPES:
             raise ReleaseRejected(f'{where}: unknown source type')
-        _check_pattern_metadata(where, record['rules'])
+        _check_pattern_metadata(where,
+                                record['rules'] + record.get('fixed_rules', []))
+        if record['channel'] == 'production' and record.get('fixed_rules'):
+            raise ReleaseRejected(
+                f'{where}: range-wide fixed veto is unsafe in production')
+    return expected_source
+
+
+def validate_source_pack(pack: dict, rulefile: Path, *, packfile: Path) -> None:
+    expected_source = render_pack(pack)
+    cve = pack['cve']
     if packfile.is_symlink() or rulefile.is_symlink():
         raise ReleaseRejected(
             f'{cve}: symlinked source files are not permitted')
@@ -118,8 +131,6 @@ def _record_rows(signatures: Path, catalog_cves: list[str],
     rows = []
     for cve in catalog_cves:
         pack_path = signatures / cve / 'pack.json'
-        if not pack_path.is_file():
-            continue  # research-only CVE: no machine record
         rule_path = signatures / cve / 'rules-exec.yar'
         pack = read_json(pack_path)
         pack_digest, rules_digest = sha256_file(pack_path), sha256_file(
@@ -133,7 +144,8 @@ def _record_rows(signatures: Path, catalog_cves: list[str],
                 'record_sha256': record_sha256(record),
                 'channel': record['channel'],
                 'platform': record['platform'],
-                'pattern_count': len(record['rules']),
+                'pattern_count':
+                    (len(record['rules']) + len(record.get('fixed_rules', []))),
                 'pack_sha256': pack_digest,
                 'rules_sha256': rules_digest,
             }, source_from_packs([{
@@ -143,7 +155,7 @@ def _record_rows(signatures: Path, catalog_cves: list[str],
     return rows
 
 
-def _compile_rules(scanner: Path, source: Path, compiled: Path) -> None:
+def compile_rules(scanner: Path, source: Path, compiled: Path) -> None:
     try:
         process = subprocess.run([
             str(scanner), 'compile', '--rules',
@@ -178,16 +190,12 @@ def assemble_git_tree(signatures: Path,
     root = signatures.resolve().parent
     if signatures.resolve() != root / 'signatures':
         raise ReleaseRejected('noncanonical Git signatures directory')
-    check(root)  # validates every pack and global record-ID uniqueness
+    catalog_cves = check(root)
     if not scanner.is_file() or not scanner.stat().st_mode & 0o111:
         raise ReleaseRejected('native YARA-X scanner executable is required')
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         raise ReleaseRejected('refusing nonempty database output')
 
-    catalog_cves = sorted(
-        directory.name
-        for directory in signatures.iterdir()
-        if directory.is_dir() and CVE_ID.fullmatch(directory.name))
     rows = _record_rows(signatures, catalog_cves, channel)
     if not rows:
         raise ReleaseRejected(
@@ -204,11 +212,13 @@ def assemble_git_tree(signatures: Path,
         work = Path(temporary)
         (work / 'database.yar').write_text(
             '\n'.join(source for _, source in rows) + '\n', encoding='utf-8')
-        _compile_rules(scanner, work / 'database.yar', work / 'database.yarc')
+        compile_rules(scanner, work / 'database.yar', work / 'database.yarc')
         write_json(
             work / 'index.json', {
                 'schema_version':
-                    2,
+                    3,
+                'engine':
+                    ENGINE,
                 'name':
                     'VulnImprint DB',
                 'channel':
@@ -223,29 +233,13 @@ def assemble_git_tree(signatures: Path,
                 'entries':
                     entries,
             })
-        write_json(work / 'database-report.json', {
-            'schema_version': 1,
-            'channel': channel,
-            **counts,
-            'records': entries,
-        })
         digests = {name: sha256_file(work / name) for name in ARTIFACTS}
-        write_json(
-            work / 'manifest.json', {
-                'schema_version': 3,
-                'artifacts': digests,
-                'profile': PROFILE_ID,
-                'channel': channel,
-                'cve_count': counts['cve_count'],
-                'record_count': counts['record_count'],
-                'engine': ENGINE,
-            })
         (work / 'SHA256SUMS').write_text(''.join(
             f'{digest}  {name}\n' for name, digest in sorted(digests.items())),
                                          encoding='utf-8')
         verify_release(work, scanner=scanner)
         out.mkdir(parents=True, exist_ok=True)
-        for name in (*ARTIFACTS, 'manifest.json', 'SHA256SUMS'):
+        for name in (*ARTIFACTS, 'SHA256SUMS'):
             shutil.copy2(work / name, out / name)
     return {
         'status': 'PASS',
@@ -260,37 +254,28 @@ def assemble_git_tree(signatures: Path,
 # --- verification ----------------------------------------------------------------
 
 
-def _verify_manifest(directory: Path) -> dict:
-    manifest = read_json(directory / 'manifest.json')
-    if (manifest.get('schema_version') != 3 or
-            not isinstance(manifest.get('artifacts'), dict) or
-            manifest.get('channel') not in CHANNELS):
-        raise ReleaseRejected('invalid DB manifest schema or channel')
-    if (manifest.get('profile') != PROFILE_ID or
-            manifest.get('engine') != ENGINE):
-        raise ReleaseRejected('DB engine or platform profile mismatch')
-    if set(manifest['artifacts']) != set(ARTIFACTS):
-        raise ReleaseRejected('incomplete release manifest')
-    for name, digest in manifest['artifacts'].items():
-        if not HASH.fullmatch(str(digest)) or sha256_file(
-                directory / name) != digest:
-            raise ReleaseRejected('release digest mismatch: ' + name)
+def _verify_checksums(directory: Path) -> None:
     observed = {}
-    try:
-        for line in (directory /
-                     'SHA256SUMS').read_text(encoding='utf-8').splitlines():
-            digest, separator, name = line.partition('  ')
-            if not separator or name in observed or not HASH.fullmatch(digest):
-                raise ReleaseRejected('invalid or repeated SHA256SUMS entry')
-            observed[name] = digest
-    except OSError as exc:
-        raise ReleaseRejected('missing SHA256SUMS') from exc
-    if observed != manifest['artifacts']:
-        raise ReleaseRejected('SHA256SUMS does not match DB manifest')
-    return manifest
+    sums = directory / 'SHA256SUMS'
+    if sums.is_symlink() or not sums.is_file():
+        raise ReleaseRejected('invalid SHA256SUMS file')
+    for line in (directory /
+                 'SHA256SUMS').read_text(encoding='utf-8').splitlines():
+        digest, separator, name = line.partition('  ')
+        if (not separator or name in observed or name not in ARTIFACTS or
+                not HASH.fullmatch(digest)):
+            raise ReleaseRejected('invalid or repeated SHA256SUMS entry')
+        observed[name] = digest
+    if set(observed) != set(ARTIFACTS):
+        raise ReleaseRejected('incomplete SHA256SUMS')
+    for name, digest in observed.items():
+        path = directory / name
+        if path.is_symlink() or not path.is_file() or sha256_file(
+                path) != digest:
+            raise ReleaseRejected('SHA256SUMS digest mismatch: ' + name)
 
 
-def _verify_entry(entry: object, manifest_channel: str) -> tuple[str, str, int]:
+def _verify_entry(entry: object, database_channel: str) -> tuple[str, str, int]:
     """Validate one index entry; returns (cve, record_id, pattern_count)."""
     if not isinstance(entry, dict):
         raise ReleaseRejected('malformed database record index entry')
@@ -298,8 +283,9 @@ def _verify_entry(entry: object, manifest_channel: str) -> tuple[str, str, int]:
                                entry.get('channel'))
     if (not isinstance(cve, str) or not CVE_ID.fullmatch(cve) or
             not isinstance(record_id, str) or
-            not RECORD_ID.fullmatch(record_id) or channel not in CHANNELS or
-        (manifest_channel == 'production' and channel != 'production')):
+            not RECORD_ID.fullmatch(record_id) or
+            not isinstance(channel, str) or channel not in CHANNELS or
+        (database_channel == 'production' and channel != 'production')):
         raise ReleaseRejected('invalid CVE/record identity or channel')
     for field in ('record_sha256', 'pack_sha256', 'rules_sha256'):
         digest = entry.get(field)
@@ -313,11 +299,13 @@ def _verify_entry(entry: object, manifest_channel: str) -> tuple[str, str, int]:
     return cve, record_id, count
 
 
-def _verify_index(directory: Path, manifest: dict) -> tuple[dict, set[str]]:
+def _verify_index(directory: Path) -> tuple[dict, set[str]]:
     index = read_json(directory / 'index.json')
-    if (index.get('schema_version') != 2 or
-            index.get('channel') != manifest['channel'] or
-            index.get('profile') != PLATFORM):
+    if (not isinstance(index, dict) or index.get('schema_version') != 3 or
+            not isinstance(index.get('channel'), str) or
+            index.get('channel') not in CHANNELS or
+            not is_supported_platform(index.get('profile')) or
+            index.get('engine') != ENGINE):
         raise ReleaseRejected(
             'unsupported DB index version, channel or binary profile')
     entries = index.get('entries')
@@ -325,17 +313,18 @@ def _verify_index(directory: Path, manifest: dict) -> tuple[dict, set[str]]:
         raise ReleaseRejected('database has no records')
     record_ids, cves, pattern_total = set(), set(), 0
     for entry in entries:
-        cve, record_id, count = _verify_entry(entry, manifest['channel'])
+        cve, record_id, count = _verify_entry(entry, index['channel'])
         if record_id in record_ids:
             raise ReleaseRejected('duplicate database record ID')
         record_ids.add(record_id)
         cves.add(cve)
         pattern_total += count
-    if (len(entries) != index.get('record_count') or
+    if (any(
+            type(index.get(key)) is not int
+            for key in ('record_count', 'cve_count', 'pattern_count')) or
+            len(entries) != index.get('record_count') or
             len(cves) != index.get('cve_count') or
-            pattern_total != index.get('pattern_count') or
-            len(cves) != manifest.get('cve_count') or
-            len(entries) != manifest.get('record_count')):
+            pattern_total != index.get('pattern_count')):
         raise ReleaseRejected('database record/CVE/pattern accounting mismatch')
     if entries != sorted(entries,
                          key=lambda row: (row['cve'], row['record_id'])):
@@ -344,25 +333,13 @@ def _verify_index(directory: Path, manifest: dict) -> tuple[dict, set[str]]:
     return index, cves
 
 
-def _verify_report_and_catalog(directory: Path, index: dict,
-                               cves: set[str]) -> None:
-    report = read_json(directory / 'database-report.json')
-    if (report.get('schema_version') != 1 or
-            report.get('channel') != index['channel'] or
-            report.get('cve_count') != index['cve_count'] or
-            report.get('record_count') != index['record_count'] or
-            report.get('pattern_count') != index['pattern_count'] or
-            report.get('records') != index['entries']):
-        raise ReleaseRejected('database report and index disagree')
+def _verify_catalog(index: dict, cves: set[str]) -> None:
     catalog = index.get('source_cves')
     excluded = index.get('excluded_from_channel_cves')
-    if catalog is None and excluded is None:
-        return
-    if (not isinstance(catalog, list) or catalog != sorted(set(catalog)) or
-            not isinstance(excluded, list) or
-            excluded != sorted(set(excluded)) or
+    if (not isinstance(catalog, list) or
             any(not isinstance(cve, str) or not CVE_ID.fullmatch(cve)
-                for cve in catalog) or
+                for cve in catalog) or catalog != sorted(set(catalog)) or
+            not isinstance(excluded, list) or
             excluded != sorted(set(catalog) - cves) or
             not cves <= set(catalog)):
         raise ReleaseRejected(
@@ -382,18 +359,20 @@ def _verify_native(directory: Path, scanner: Path, index: dict) -> None:
             raise ReleaseRejected(
                 'native YARA-X could not load compiled database')
         native = json.loads(completed.stdout)
-        if native.get('engine') != 'yara-x' or native.get(
-                'rules') != index['record_count']:
+        if (not isinstance(native, dict) or native.get('engine') != 'yara-x' or
+                native.get('rules') != index['record_count']):
             raise ReleaseRejected('native rule count and DB index differ')
     except (OSError, subprocess.TimeoutExpired, ValueError) as exc:
         raise ReleaseRejected('native YARA-X DB verification failed') from exc
 
 
 def verify_release(directory: Path, *, scanner: Path | None = None) -> dict:
-    """Verify database source, index, manifest and native compiled rule counts."""
-    manifest = _verify_manifest(directory)
-    index, cves = _verify_index(directory, manifest)
-    _verify_report_and_catalog(directory, index, cves)
+    """Verify database checksums, index and native compiled rule count."""
+    if {p.name for p in directory.iterdir()} != {*ARTIFACTS, 'SHA256SUMS'}:
+        raise ReleaseRejected('unexpected or missing database files')
+    _verify_checksums(directory)
+    index, cves = _verify_index(directory)
+    _verify_catalog(index, cves)
     if scanner is not None:
         _verify_native(directory, scanner, index)
     return {

@@ -20,6 +20,10 @@ class UnsupportedBinary(ValueError):
     """Input is not a supported ELF image or contains unsafe ranges."""
 
 
+class NoExecutableCode(UnsupportedBinary):
+    """Valid ELF has no file-backed executable ranges."""
+
+
 # Supported x86-64 relocation widths (System V AMD64 ABI, relocation types).
 # Unknown relocations are represented with width None and reject matching code.
 _RELOC_WIDTH = {
@@ -84,7 +88,11 @@ class ELF:
                 key = section.name
                 if key in self.sections:
                     key = f'{section.name}#{index}'
-                self.sections[key] = (address, offset, size)
+                # Relocatable sections commonly all start at VA zero. Use
+                # original file offsets as internal decoding coordinates,
+                # never as linked virtual addresses.
+                self.sections[key] = (offset if self.kind == 1 else address,
+                                      offset, size)
                 self._section_indexes[index] = key
             for segment in self._file.iter_segments():
                 if segment['p_type'] != 'PT_LOAD':
@@ -97,9 +105,10 @@ class ELF:
                 if size and int(segment['p_flags']) & 1:
                     self.segments.append(
                         (int(segment['p_vaddr']), offset, size))
-            if (self.kind == 1 and not self.sections) or (self.kind != 1 and
-                                                          not self.segments):
-                raise UnsupportedBinary('no executable ELF code ranges')
+            if (self.kind == 1 and
+                    not any(size for _, _, size in self.sections.values())) or (
+                        self.kind != 1 and not self.segments):
+                raise NoExecutableCode('no executable ELF code ranges')
             self._mapped_sections = {}
             if self.kind != 1:
                 for name, (address, offset, size) in self.sections.items():
@@ -125,7 +134,7 @@ class ELF:
                     if pieces:
                         self._mapped_sections[name] = pieces
                 if self._file.num_sections() and not self._mapped_sections:
-                    raise UnsupportedBinary(
+                    raise NoExecutableCode(
                         'no file-backed executable sections in executable segments'
                     )
         except (ELFError, EOFError, IndexError, OverflowError,

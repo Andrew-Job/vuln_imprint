@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Smoke-test the Scanner with five selected production CVEs.
+"""Smoke-test every production pattern with the native Scanner.
 
 Generates ELF byte fixtures from the canonical production rules. This tests
 native matching and file offsets, not CVE detection accuracy.
@@ -13,16 +13,10 @@ import subprocess
 import sys
 import tempfile
 
+from factory.hashing import sha256_file
 from factory.patterns import Pattern
 
 ROOT = Path(__file__).resolve().parents[1]
-SMOKE_CVES = (
-    "CVE-2026-22695",
-    "CVE-2026-22801",
-    "CVE-2026-25646",
-    "CVE-2026-33416",
-    "CVE-2026-34757",
-)
 
 
 def run(*args: str) -> str:
@@ -36,15 +30,13 @@ def run(*args: str) -> str:
 
 def fixture_patterns(root: Path = ROOT) -> list[tuple[str, str, str, bytes]]:
     result = []
-    for cve in SMOKE_CVES:
-        pack = json.loads((root / "signatures" / cve /
-                           "pack.json").read_text(encoding="utf-8"))
+    for path in sorted((root / "signatures").glob("CVE-*/pack.json")):
+        pack = json.loads(path.read_text(encoding="utf-8"))
+        cve = pack["cve"]
         production = [
             record for record in pack["records"]
             if record["channel"] == "production"
         ]
-        if not production:
-            raise ValueError(f"{cve}: missing production smoke-test record")
         for record in production:
             for index, rule in enumerate(record["rules"]):
                 pattern = Pattern.from_hex(rule["hex"])
@@ -76,33 +68,48 @@ def build_fixture(directory: Path, patterns: list,
     ])
     source = directory / "probes.S"
     source.write_text("\n".join(asm) + "\n", encoding="utf-8")
+    # The same bytes must not match when stored in a non-executable section.
+    data_source = directory / "data-probes.S"
+    data_source.write_text(source.read_text(encoding="utf-8").replace(
+        '.section .text.vulnimprint,"ax",@progbits',
+        '.section .rodata.vulnimprint,"a",@progbits').replace(
+            '.type vi_probes, @function', '.type vi_probes, @object'),
+                           encoding="utf-8")
     main = directory / "main.c"
     main.write_text("int main(void) { return 0; }\n", encoding="utf-8")
     positive = directory / "machine-patterns"
     negative = directory / "no-patterns"
     run(cc, "-O2", str(main), str(source), "-o", str(positive))
-    run(cc, "-O2", str(main), "-o", str(negative))
+    run(cc, "-O2", str(main), str(data_source), "-o", str(negative))
     return positive, negative
 
 
 def check(scanner: Path, database: Path, cc: str = "cc") -> dict:
     patterns = fixture_patterns()
+    from factory.elf import ELF
+
+    database_digest = sha256_file(database)
     with tempfile.TemporaryDirectory(prefix="vi-cve-native-") as temp:
         positive, negative = build_fixture(Path(temp), patterns, cc)
-        image = positive.read_bytes()
+        regions = ELF(positive).executable_ranges()
         expected = set()
         for cve, record_id, pattern_name, body in patterns:
-            offset = image.find(body)
-            if offset < 0:
+            offsets = [
+                base + index
+                for base, data in regions
+                if (index := data.find(body)) >= 0
+            ]
+            if not offsets:
                 raise ValueError(
                     f"fixture bytes missing: {record_id}/{pattern_name}")
-            expected.add((cve, record_id, pattern_name, offset, len(body)))
+            expected.add((cve, record_id, pattern_name, offsets[0], len(body)))
 
         report = json.loads(
             run(str(scanner), "scan", "--compiled", str(database), "--json",
                 str(positive)))
         if (report.get("schema") != "vulnimprint.scan.yarax.v2" or
                 report.get("engine") != "yara-x" or report.get("errors") != 0 or
+                report.get("db_sha256") != database_digest or
                 report.get("truncated_files") != 0 or
                 len(report.get("results", [])) != 1 or
                 report["results"][0]["error"] is not None):
@@ -127,10 +134,16 @@ def check(scanner: Path, database: Path, cc: str = "cc") -> dict:
         clean = json.loads(
             run(str(scanner), "scan", "--compiled", str(database), "--json",
                 str(negative)))
-        if (clean["errors"] != 0 or clean["cve_count"] != 0 or
+        if (clean.get("schema") != "vulnimprint.scan.yarax.v2" or
+                clean.get("engine") != "yara-x" or
+                clean.get("db_sha256") != database_digest or
+                clean.get("errors") != 0 or clean.get("cve_count") != 0 or
+                clean.get("truncated_files") != 0 or
+                len(clean.get("results", [])) != 1 or
+                clean["results"][0]["error"] is not None or
                 clean["results"][0]["matches"]):
             raise ValueError(
-                "negative executable unexpectedly matched production rules")
+                "data-only fixture unexpectedly matched production rules")
 
         return {
             "status": "PASS",
@@ -139,8 +152,11 @@ def check(scanner: Path, database: Path, cc: str = "cc") -> dict:
             "records": len({record_id for _, record_id, *_ in expected}),
             "pattern_fixtures": len(patterns),
             "positive_file_offsets_checked": len(expected),
+            "data_only_matches": 0,
             "negative_matches": 0,
             "cve_accuracy": "NOT_ESTABLISHED",
+            "database_sha256": database_digest,
+            "scanner_sha256": sha256_file(scanner),
         }
 
 

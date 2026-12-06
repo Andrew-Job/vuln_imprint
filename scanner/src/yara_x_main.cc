@@ -79,20 +79,27 @@ std::string hex(std::uint64_t n) {
     o << "0x" << std::hex << n;
     return o.str();
 }
-ByteVec read_file(const fs::path& path, std::uintmax_t max_size) {
-    // Open the descriptor before checking its type and length to avoid TOCTOU.
+struct Descriptor {
+    int value;
+    ~Descriptor() {
+        if (value >= 0) ::close(value);
+    }
+};
+
+// Never follow the final path component or block on a FIFO. Callers
+// check the opened descriptor with fstat before reading.
+int open_read(const fs::path& path) {
     const int fd =
         ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     if (fd < 0) {
         throw std::runtime_error("cannot open regular file " + path.string());
     }
-    struct Descriptor {
-        int value;
-        ~Descriptor() {
-            if (value >= 0) ::close(value);
-        }
-    } descriptor{fd};
+    return fd;
+}
 
+ByteVec read_file(const fs::path& path, std::uintmax_t max_size) {
+    const Descriptor descriptor{open_read(path)};
+    const int fd = descriptor.value;
     struct stat stat_result{};
     if (::fstat(fd, &stat_result) != 0 || !S_ISREG(stat_result.st_mode) ||
         stat_result.st_size < 0 ||
@@ -112,6 +119,29 @@ ByteVec read_file(const fs::path& path, std::uintmax_t max_size) {
         offset += static_cast<std::size_t>(count);
     }
     return bytes;
+}
+
+bool has_elf_magic(const fs::path& path) {
+    const Descriptor descriptor{open_read(path)};
+    struct stat info{};
+    if (::fstat(descriptor.value, &info) != 0 || !S_ISREG(info.st_mode)) {
+        throw std::runtime_error("cannot inspect regular file " +
+                                 path.string());
+    }
+    unsigned char magic[4]{};
+    std::size_t offset = 0;
+    while (offset < sizeof(magic)) {
+        const auto count =
+            ::read(descriptor.value, magic + offset, sizeof(magic) - offset);
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0) {
+            throw std::runtime_error("cannot read ELF magic " + path.string());
+        }
+        if (count == 0) return false;
+        offset += static_cast<std::size_t>(count);
+    }
+    return magic[0] == 0x7f && magic[1] == 'E' && magic[2] == 'L' &&
+           magic[3] == 'F';
 }
 
 std::string read_text(const fs::path& path) {
@@ -338,7 +368,8 @@ struct Config {
     std::vector<fs::path> rule_paths;
     fs::path compiled, output, target;
     std::string database_version;
-    bool recursive = false, json = false, executable_only = true;
+    bool recursive = false, rootfs = false, json = false;
+    bool executable_only = true;
     unsigned threads = 1;
     std::size_t max_hits = 2000;
     std::size_t max_per_pattern = 256;
@@ -352,8 +383,8 @@ void usage() {
               << "  vulnimprint-scan verify --compiled base.yarc\n"
               << "  vulnimprint-scan scan "
                  "(--rules rules.yar [--rules ...] | --compiled base.yarc) "
-                 "[--recursive] [--threads N] [--all-sections] [--json] "
-                 "FILE_OR_DIRECTORY\n";
+                 "[--recursive | --rootfs] [--threads N] [--all-sections] "
+                 "[--json] FILE_OR_DIRECTORY\n";
 }
 
 Config parse(int argc, char** argv) {
@@ -373,6 +404,9 @@ Config parse(int argc, char** argv) {
         } else if (option == "--output") {
             config.output = take();
         } else if (option == "--recursive") {
+            config.recursive = true;
+        } else if (option == "--rootfs") {
+            config.rootfs = true;
             config.recursive = true;
         } else if (option == "--db-version") {
             config.database_version = take();
@@ -414,30 +448,34 @@ Config parse(int argc, char** argv) {
     return config;
 }
 
-std::vector<fs::path> discover(const fs::path& target, bool recursive) {
+std::vector<fs::path> discover(const fs::path& target, bool recursive,
+                               bool rootfs) {
     if (!fs::exists(target)) {
         throw std::runtime_error("target not found " + target.string());
     }
     if (fs::is_symlink(target)) {
         throw std::runtime_error("symlink input denied");
     }
-    if (fs::is_regular_file(target)) return {target};
+    if (!rootfs && fs::is_regular_file(target)) return {target};
     if (!fs::is_directory(target)) {
         throw std::runtime_error("target is not a regular file/directory");
     }
     std::vector<fs::path> paths;
     const auto add_entry = [&](const fs::directory_entry& entry) {
         if (entry.is_symlink()) {
+            if (rootfs) return;
             throw std::runtime_error(
                 "directory scan incomplete: symlink entry denied " +
                 entry.path().string());
         }
         if (entry.is_directory()) return;
         if (!entry.is_regular_file()) {
+            if (rootfs) return;
             throw std::runtime_error(
                 "directory scan incomplete: non-regular entry " +
                 entry.path().string());
         }
+        if (rootfs && !has_elf_magic(entry.path())) return;
         paths.push_back(entry.path());
         if (paths.size() > 10000) {
             throw std::runtime_error("too many files (limit 10000)");
@@ -453,7 +491,9 @@ std::vector<fs::path> discover(const fs::path& target, bool recursive) {
         }
     }
     if (paths.empty()) {
-        throw std::runtime_error("directory contains no regular files to scan");
+        throw std::runtime_error(
+            rootfs ? "directory contains no ELF files to scan"
+                   : "directory contains no regular files to scan");
     }
     std::sort(paths.begin(), paths.end());
     return paths;
@@ -636,8 +676,8 @@ int main(int argc, char** argv) {
                           : load_compiled(config.compiled, database_sha256);
         const int rule_count = checked_rule_count(rules.get());
         if (command == "compile") {
-            if (config.output.empty() || !config.compiled.empty() ||
-                !config.target.empty()) {
+            if (config.rootfs || config.output.empty() ||
+                !config.compiled.empty() || !config.target.empty()) {
                 throw std::runtime_error("compile needs --rules and --output");
             }
             save_compiled(rules.get(), config.output);
@@ -646,8 +686,9 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (command == "verify") {
-            if (config.compiled.empty() || !config.rule_paths.empty() ||
-                !config.target.empty() || !config.output.empty()) {
+            if (config.rootfs || config.compiled.empty() ||
+                !config.rule_paths.empty() || !config.target.empty() ||
+                !config.output.empty()) {
                 throw std::runtime_error(
                     "verify requires --compiled and no target");
             }
@@ -660,7 +701,8 @@ int main(int argc, char** argv) {
             throw std::runtime_error(
                 "scan needs FILE_OR_DIRECTORY, not --output");
         }
-        const auto paths = discover(config.target, config.recursive);
+        const auto paths =
+            discover(config.target, config.recursive, config.rootfs);
         std::vector<Report> reports(paths.size());
         std::atomic<std::size_t> next{0};
         std::atomic<std::size_t> global_hits{0};

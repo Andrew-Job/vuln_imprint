@@ -1,231 +1,269 @@
 # Create and validate a CVE machine-code signature
 
-Create one CVE-owned directory, `signatures/CVE-YYYY-NNNN/`, containing
-`pack.json` and `rules-exec.yar`. Supported target: Linux ELF64 x86-64.
-A match identifies a compiled code form, not whether the vulnerable path can be
-reached or exploited in an application.
+Use the Factory to propose masks, and the native Scanner to check them on
+real binaries. A mask detects a compiled code form, not exploitability.
+The Scanner searches executable code in Linux ELF64 x86-64 binaries, including
+library code embedded by static linking. A mask can match both shared and
+embedded code when the compiled bytes agree. Validate each claimed compiled
+form on real binaries; a shared-library sample alone does not establish
+coverage of a statically linked build.
 
-## 1. Identify the patch
+## 1. Prepare the inputs
 
-Read the CVE advisory, the complete upstream fix and any follow-up corrections.
-Identify the affected function, unsafe operation, missing guard and corrected
-behavior. Record exact source revisions and relevant backports. Choose an
-**affected** build containing the unfixed machine code and a **fixed** build
-containing the complete correction; intermediate commits may require a separate
-classification. Verify compiled code and build features rather than using
-version strings as ground truth. Distinguish code presence from runtime
-reachability.
-
-## 2. Obtain the binary pair
-
-Use either route; both continue at step 3.
-
-**A — Ready-made binaries.** Retrieve `.so` files or executables from upstream
-release archives, Debian/RPM packages, Python wheels or container images.
-Extract them without modifying their machine code (`dpkg-deb -x` for `.deb`,
-`rpm2cpio | cpio` for `.rpm`, `unzip` for wheels). Confirm their ELF type and
-record their package origin, SHA-256 and exact build configuration.
-
-For Debian components, `tools.debian_corpus` downloads hash-verified packages
-and their `-dbgsym` symbols from [snapshot.debian.org](https://snapshot.debian.org);
-the [candidate miner](#3a-propose-candidates-with-toolsmask_miner) uses them.
-
-**B — Source-built binaries.** Check out affected and fully fixed revisions
-into separate clean directories. Use the component's normal build procedure
-with comparable compiler, optimization and feature flags; retain the ELF files
-and record source SHAs, build commands, compiler versions and SHA-256. For
-statically linked code, link a host against the component archive and confirm
-that the target function is present in its executable ranges. A new build must
-not silently reuse binaries or reports from an earlier run.
+Install the Factory dependencies from the repository root:
 
 ```bash
-file vulnerable.so fixed.so
-sha256sum vulnerable.so fixed.so
-readelf -Ws vulnerable.so | grep 'FUNCTION_NAME'
-readelf -Ws fixed.so | grep 'FUNCTION_NAME'
+python3 -m pip install -r requirements-factory.txt
 ```
 
-Separate discovery samples used to choose or refine a mask from validation
-samples held out until the mask is fixed. Include affected, fully fixed, genuine
-backport and unrelated ELF controls where available. Feature-disabled builds
-are negative controls only when the vulnerable code was not compiled; unreachable
-but still present machine code is not automatically a false positive. Different
-ELF hashes or link layouts with identical relevant instructions do not establish
-independent machine-code forms. A compiler/optimization form is not validated
-independently merely because the same build was stripped or relinked.
+Identify the CVE, the complete upstream fix (including follow-up patches),
+and affected and fixed builds. For distribution packages, use the exact source
+package name and distribution-specific versions from the advisory and package
+publication history.
+For source builds, use exact upstream Git commits. Version numbers alone
+are not ground truth: backports and disabled build features may change the
+compiled code. Keep downloads, builds and reports under `.work/`.
 
-## 3. Extract the vulnerable instructions
+Reserve independent validation binaries before choosing masks. Use an affected
+binary, a fully fixed binary and unrelated ELF controls; include backports,
+compiler variants, static hosts and wide-character builds when applicable.
+Use linked executables to establish static-link coverage, not just `.o` files.
+
+## 2. Generate candidates
+
+### Debian packages
+
+This route needs GNU binutils, an authenticated GitHub CLI (`gh`), and HTTPS
+access to Debian Snapshot, OSV and GitHub. Set `CVE`, `SOURCE`, `AFFECTED` and
+`FIXED` to the CVE ID, Debian source package and exact package versions:
 
 ```bash
-objdump -drwC vulnerable.so > vulnerable.asm
-objdump -drwC fixed.so > fixed.asm
+python -m tools.mask_miner --cve "$CVE" --source "$SOURCE" \
+  --affected "$AFFECTED" --fixed "$FIXED" \
+  --cache .work/cache --output ".work/$CVE.miner.json"
 ```
 
-Follow the patch from source statements to the affected and fixed control
-flow and data flow. DWARF line mappings (`objdump -dSl`) help locate code but
-are not proof: optimizations may move or inline instructions. Identify the
-unsafe calculation and the corresponding guard or corrected operation. For
-stripped binaries, use
-[Ghidra](https://github.com/NationalSecurityAgency/ghidra),
-[BinExport](https://github.com/google/binexport) +
-[BinDiff](https://github.com/google/bindiff), or
-[VxSig](https://github.com/google/vxsig) to propose candidate locations; review each
-candidate against the upstream patch. Do not accept the first window absent
-from fixed binaries solely because it has enough fixed bytes. Select whole
-instructions that characterize the vulnerable computation, and document how
-its inputs reach the unsafe operation and its sink. Review conditional branches
-and reject accidental sequences spanning dead padding or unrelated blocks.
-A manually selected interval is acceptable; its semantic correctness cannot
-be established by checking that an evidence JSON contains an explanation.
-Bind the patch-to-instruction mapping to the source and binary hashes.
-Addresses are outputs of this localization, not portable selectors.
+Repeat `--affected` for additional affected versions. The miner obtains the
+patch, packages and debug symbols, locates changed functions, normalizes
+instruction windows and screens them against fixed builds and unrelated
+libraries. Shared libraries and archive members are considered separately
+for coverage; each candidate is checked against both fixed forms.
 
-For a manually reviewed patch-guided window, the existing Factory API converts
-whole instructions to a normalized hex mask. Replace the ELF path, symbol, and
-**VA** interval with those established for that exact binary:
-
-```python
-from pathlib import Path
-from factory.disasm import disassemble
-
-elf = Path('work/vulnerable.so')
-start, end = 0x1000, 0x1040  # illustrative: replace with reviewed ELF VAs
-ins = [i for i in disassemble(elf, ['FUNCTION_NAME'])
-       if start <= i.va < end]
-if (not ins or ins[0].va != start or
-    any(a.va + len(a.raw) != b.va for a, b in zip(ins, ins[1:])) or
-    ins[-1].va + len(ins[-1].raw) != end):
-    raise ValueError('window is not contiguous, instruction-aligned code')
-Path('work').mkdir(exist_ok=True)
-Path('work/mask.hex').write_text(
-    ' '.join(i.normalized.to_hex() for i in ins) + '\n')
-```
-
-This checks instruction boundaries, **not** semantics. Review the decoded
-instructions and actual control-flow edges separately; all selected bytes must
-belong to the intended source-derived operation. Do not assume a fixed build
-cannot retain the same window behind a newly added guard. Record such
-backport behavior explicitly and use real fixed/backport controls.
-
-Use the existing Factory disassembler/normalizer to obtain a space-separated
-YARA-X hex pattern. Wildcard relocation, address and relative branch/call
-displacements as needed, without wildcarding the instructions essential to
-the vulnerability. Inspect the decoded bytes and execution edges after
-normalization. Save the chosen pattern to `work/mask.hex`. Each pattern must
-have at least **28 bytes, including 24 fixed bytes**. Add separate masks for
-distinct vulnerable machine-code forms rather than widening one mask until
-it matches unrelated code. If the component has Unicode or wide-character
-build modes, inspect each affected code form separately; a YARA string
-`wide` modifier does not turn a machine-code mask into a wide-character variant.
-
-## 3a. Propose candidates with `tools.mask_miner`
-
-For C components packaged by Debian, `tools.mask_miner` derives candidate
-windows from an affected/fixed build pair. Write a job file:
+For advanced jobs, `--job JOB.json` accepts the same inputs as JSON:
 
 ```json
-{"cve": "CVE-YYYY-NNNN", "source": "libxml2",
- "affected": "2.15.3+dfsg-1", "fixed": "2.15.4+dfsg-1",
- "other_affected": ["2.15.2+dfsg-0.1"]}
+{
+  "cve": "CVE-YYYY-NNNN",
+  "source": "libxml2",
+  "affected_builds": ["AFFECTED_VERSION"],
+  "fixed": "FIXED_VERSION"
+}
 ```
 
-- `fixed` is the first Debian version that ships the upstream fix.
-- `affected` is the latest upload whose upstream release is strictly earlier
-  than the fix release. A `~bpo` or `~deb` build of the fixed release contains
-  the fix and is not an affected build.
-- `other_affected` lists at least one earlier release; a candidate must match
-  it as well as `affected`.
+Replace the illustrative ID and versions. An optional `max_candidates` limits
+candidate enumeration; leaving it unset avoids discarding lower-ranked windows.
+
+### Ubuntu packages
+
+Use an Ubuntu environment with APT, `dpkg-deb` (including zstd support),
+`ubuntu-keyring`, GNU binutils, the GitHub CLI and HTTPS access. Identify the
+source package and exact affected and fixed versions on the
+[Ubuntu CVE tracker](https://ubuntu.com/security/cves) and the package's
+Launchpad publishing history. Choose UTC timestamps at which the versions
+were published in the [Ubuntu Snapshot Service](https://snapshot.ubuntu.com/).
+A single snapshot is enough if it contains both versions. Run a separate job
+for each Ubuntu release.
+
+Set `CVE`, `SOURCE`, `AFFECTED`, `FIXED`, `AFFECTED_SNAPSHOT` and
+`FIXED_SNAPSHOT` to those values. For Ubuntu 24.04 LTS (`noble`):
 
 ```bash
-python -m tools.mask_miner --job work/jobs/CVE-YYYY-NNNN.json \
-  --cache work/cache --output work/out/CVE-YYYY-NNNN.json
+python -m tools.mask_miner --cve "$CVE" --source "$SOURCE" \
+  --affected "$AFFECTED" --fixed "$FIXED" \
+  --ubuntu-series noble \
+  --ubuntu-snapshot "$AFFECTED_SNAPSHOT" \
+  --ubuntu-snapshot "$FIXED_SNAPSHOT" \
+  --cache .work/cache --output ".work/$CVE.miner.json"
 ```
 
-It needs network access, an authenticated GitHub CLI (`gh`) and GNU binutils.
-The miner downloads the upstream fix, locates the patched functions in the
-affected build and returns windows that cover code the fix changed, match every
-affected build and match no fixed build and no unrelated Debian library. The
-report lists each candidate's `hex`, `va`, `file_offset` and
-`changed_line_instructions` (overlap with the patched source lines; higher is
-better). A library without debug symbols for both builds yields no candidates;
-use route B or localize the code manually.
+Snapshot timestamps have the form `YYYYMMDDTHHMMSSZ`. Repeat
+`--ubuntu-snapshot` for additional dates. A JSON job uses `ubuntu_series`
+and `ubuntu_snapshots` (a list of timestamps) alongside the package fields.
+The miner reads signed archive indexes using APT in its own cache, checks
+package SHA-256 values, and retrieves available debug symbols from Ubuntu
+by ELF build ID. It does not install or execute the downloaded packages or
+modify the system APT configuration. Unrelated controls come from the same
+Ubuntu snapshots. If an exact package version or its debug information is
+unavailable, use another verified snapshot or the source-build route.
 
-**Review every candidate against the upstream hunk.** Accept a window when its
-decoded instructions contain the operation the patch removes or replaces: a
-constant (`sizeof(xaddr.sa)` compiled as `mov dword ptr [rsp+...], 0x10`), a
-width or sign conversion, the order of two calls, or the code directly before
-a missing comparison. A window that differs from the fixed build only through
-register allocation or code layout does not characterize the vulnerability;
-choose another window or another CVE.
+### Source builds
 
-## 4. Screen the masks on real ELF controls
+Use this route if the distribution packages or debug symbols are unavailable, or
+if more compiler/linkage variants are needed. It requires Docker, Git, an
+x86-64 compiler image and the build tools used by the component's recipe.
+The example below uses the zlib recipe in `tools/recipes/`. For another
+component, choose a recipe that produces static archives at the selected source
+revisions. Build compiler images locally. For example:
 
-Create `work/CVE-YYYY-NNNN.samples.json`:
+```dockerfile
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    gcc-12 make binutils libc6-dev cmake && rm -rf /var/lib/apt/lists/*
+```
+
+Create `.work/` (`mkdir -p .work`), save this as `.work/Dockerfile.gcc12`,
+and build the image with
+`docker build --platform linux/amd64 -t vi-gcc-12 -f .work/Dockerfile.gcc12 .work`,
+and check the actual compiler version. Use a disposable build environment.
+
+A complete zlib example, `.work/zlib.json`, uses the affected and fully fixed
+commits documented for CVE-2022-37434:
+
+```json
+{
+  "cve": "CVE-2022-37434",
+  "recipe": "zlib",
+  "affected_commit": "b8bd09801f4a2c224655e14edffc5793943a33d2",
+  "fix_commit": "1eb7682f845ac9e9bf9ae35bbfb3bad5dacbd91d",
+  "toolchains": ["gcc-12"],
+  "optimizations": ["-O2"],
+  "positions": ["pie"]
+}
+```
+
+```bash
+CVE=CVE-2022-37434
+python -m tools.source_build --spec .work/zlib.json \
+  --cache .work/cache --image gcc-12=vi-gcc-12 \
+  --output .work/zlib-builds
+python -m tools.mask_miner --source-builds .work/zlib-builds/manifest.json \
+  --cache .work/cache --output .work/CVE-2022-37434.miner.json
+```
+
+The manifest pins compiler identities, container image IDs, source revisions,
+flags, archives and linked hosts by SHA-256. A failed/incomplete build matrix
+cannot be mined. Mining also needs access to the negative-control corpus.
+Debian is the default; pass `--ubuntu-series` and `--ubuntu-snapshot` to
+`mask_miner` to use Ubuntu controls instead.
+Use `--repository PATH` with a local upstream Git clone.
+For a wider matrix, choose available compilers (`gcc-12`, `gcc-14`, `clang-16`,
+`clang-19`), optimizations (`-O1`, `-O2`, `-O3`, `-Os`) and positions (`pic`,
+`pie`, `nopie`); provide an image for each compiler. Identical machine-code
+forms do not need separate masks merely because the distribution differs.
+
+### Interpret the miner report
+
+`coverage` lists selected positive masks, builds covered, `uncovered` builds
+and (for package builds) `missing_form`. The selected masks form a greedy
+cover, not an optimal or proven CVE detector. `control_failures` identifies incomplete
+negative controls. A `NONE` or `NO_FIX_DIFF` result requires another source
+build, a different binary pair or manual localization. For source builds,
+coverage is measured on the actual linked hosts.
+
+Check that each selected window belongs to the vulnerable operation in the
+patch, including inlined code. A pattern absent from fixed builds can still
+represent an unrelated compiler change. `fixed_candidates` are diagnostic
+only: a fixed-code match must not suppress a separate vulnerable instance.
+
+## 3. Create a test record
+
+For a report containing selected coverage:
+
+```bash
+python -m tools.manual_rules init --cve "$CVE" \
+  --from-report ".work/$CVE.miner.json" --output ".work/$CVE"
+```
+
+This produces `pack.json` and `rules-exec.yar` in a new directory. Report
+imports are test-channel records. No machine-code analysis or approval is
+implied by their creation. Inspect the selected alternatives and report
+before testing them. For an existing CVE, work on a copy of its directory,
+retain existing record IDs and masks, and add only justified alternatives.
+Import new candidates into a separate empty directory (for example
+`.work/$CVE-new`) before combining them with the existing pack.
+After editing the pack, regenerate the YARA source:
+
+```bash
+python -m tools.manual_rules render --directory ".work/$CVE"
+```
+
+If you have reviewed a mask manually, place its hex bytes in `.work/mask.hex`
+(the format is hexadecimal bytes and `??` wildcards, at least 28 bytes and
+24 completely fixed bytes), and create a test record with:
+
+```bash
+python -m tools.manual_rules init --cve "$CVE" \
+  --hex "$(cat .work/mask.hex)" --output ".work/$CVE"
+```
+
+Repeat `--hex` for distinct alternatives. For a manually selected interval,
+use the Factory disassembler (`factory.disasm.disassemble`) on whole,
+contiguous instructions; do not concatenate code across sections or objects.
+Review wildcarded relocations, branches, data flow and the upstream fix.
+
+## 4. Validate on real binaries
+
+Create a sample manifest, `.work/$CVE.samples.json`, using the actual CVE ID,
+paths and hashes (`sha256sum FILE`). Each sample must have a documented source
+and reason for its affected/fixed/unrelated classification. For example:
 
 ```json
 {
   "schema_version": 1,
   "cve": "CVE-YYYY-NNNN",
   "samples": [
-    {"id":"v1","path":"/absolute/vulnerable.so","sha256":"ACTUAL_SHA256","label":"affected","origin":"package/build source","label_basis":"unfixed path verified in FUNCTION_NAME"},
-    {"id":"f1","path":"/absolute/fixed.so","sha256":"ACTUAL_SHA256","label":"fixed","origin":"package/build source","label_basis":"fixed instructions verified in FUNCTION_NAME"},
-    {"id":"u1","path":"/absolute/unrelated.so","sha256":"ACTUAL_SHA256","label":"unrelated","origin":"package/build source","label_basis":"unrelated component"}
+    {"id":"a1","path":"affected.so","sha256":"SHA256","label":"affected","origin":"PACKAGE_OR_COMMIT","label_basis":"UNFIXED_CODE"},
+    {"id":"f1","path":"fixed.so","sha256":"SHA256","label":"fixed","origin":"PACKAGE_OR_COMMIT","label_basis":"COMPLETE_FIX"},
+    {"id":"u1","path":"unrelated.so","sha256":"SHA256","label":"unrelated","origin":"PACKAGE_OR_COMMIT","label_basis":"UNRELATED_COMPONENT"}
   ]
 }
 ```
 
-From the repository root, replace the example CVE with your chosen ID:
+Paths are relative to the manifest or absolute. `backport` is an additional
+negative label for a verified corrected build. Add independent controls for
+all claimed profiles. Build the Scanner as described in [Development](DEVELOPMENT.md)
+or use the executable `vulnimprint-scan` from a compatible release.
 
 ```bash
-CVE=CVE-YYYY-NNNN
-MASK="$(cat work/mask.hex)"
-python -m tools.binary_samples --cve "$CVE" --hex "$MASK" \
-  --samples "work/$CVE.samples.json" --output "work/$CVE.screen.json"
-```
-
-Require `PASS_PRELIMINARY` for the explicitly claimed machine-code profile:
-hits in the affected controls, no hits in fixed/backported/unrelated controls,
-and offsets within the vulnerable function. Review every alternative pattern
-against all negative controls: a record matches when **any** of its patterns
-matches, even if a different pattern was designed for that compiler. Search **executable ELF ranges**,
-not the complete file or debug/data sections. Keep the full exploratory matrix
-including any FN; report unsupported compiler/optimization forms rather than
-removing them from the results or weakening the mask to force coverage.
-Independently validate the frozen mask on held-out binaries. If a holdout is
-used to adjust the mask, it becomes a discovery sample. Preliminary screening
-uses the reference matcher; native YARA-X/Scanner acceptance is a separate step.
-
-## 5. Add the CVE record
-
-```bash
-python -m tools.manual_rules init --cve "$CVE" \
-  --record-key vulnerable-variant --channel test --hex "$MASK" \
-  --output "signatures/$CVE"
-python -m tools.manual_rules lint --directory "signatures/$CVE"
+SCANNER=build/scanner/vulnimprint-scan
 python -m tools.binary_samples --cve "$CVE" \
-  --pack "signatures/$CVE/pack.json" \
-  --samples "work/$CVE.samples.json" --output "work/$CVE.pack-screen.json"
+  --pack ".work/$CVE/pack.json" --samples ".work/$CVE.samples.json" \
+  --scanner "$SCANNER" --output ".work/$CVE.native.json"
 ```
 
-Repeat `--hex` in `init` to add alternative patterns within this record.
-For an existing CVE, retain its `record_id` and regenerate the canonical rule
-source as described in [Database](DATABASE.md).
+The command compiles the candidate's YARA source with the native Scanner in a
+temporary directory, checks the reference matcher and compares the native
+record, pattern, offset and length for every observation. `--database PATH`
+optionally checks the same pack against an existing compiled database instead.
+Without `--scanner`, the result is preliminary screening only.
 
-## 6. Verify and commit
+Require `PASS_NATIVE`, correct offsets in the affected operation, no fixed or
+unrelated matches, and independent positive evidence for each new pattern.
+A failed holdout becomes a discovery sample if it is used to revise a mask;
+reserve a new holdout before acceptance. A successful synthetic CI fixture
+only proves matching mechanics, not CVE accuracy.
 
-Use the native Scanner with the assembled database on affected, fixed and
-held-out control ELF files. Check actual CVE, `record_id`, pattern IDs and
-**file offsets**, not merely whether any rule matched. Preserve SHA-256,
-TP/TN/FP/FN and native command logs. Only select `production` for a record whose
-claimed machine-code profile and scope are supported by the evidence;
-channel assignment does not prove detection correctness or exploitability.
-GitHub Actions validates native integration and release database consistency.
+## 5. Contribute production masks
 
-Commit only the production `pack.json` and canonical `rules-exec.yar` for a
-new detection. Record the vulnerability-specific fix, supported machine-code
-forms, affected/fixed sample SHA-256, match offsets, screening counts and scope in
-the CVE record `notes`. Retain the full sample matrix and reproduction logs
-for reviewer verification outside the product source tree; do not commit
-specimen binaries or investigation artifacts. The reviewer must be able to
-reproduce the positive and negative observations before admitting a record to
-`production`.
+For a validated record, set its `channel` to `production` in `pack.json` and
+record the upstream fix, supported compiled forms, sample SHA-256, observed
+file offsets and limitations in its `notes`. Run `manual_rules render` after
+editing and validate the final combined pack again. Place the accepted
+`pack.json` and `rules-exec.yar` under `signatures/$CVE/`. Keep sample binaries
+and reports under `.work/`; supply reproducible evidence with the pull request.
+
+Production rules must use positive patterns only. Test-channel fixed-code
+vetoes can suppress a separate affected copy and are not permitted in production.
+No automatic production admission is performed by the Factory.
+
+## Optional binary comparison tools
+
+Use [Ghidra/ghidriff](https://github.com/clearbluejar/ghidriff) to locate
+changed functions when symbols or DWARF are missing. Use
+[BinExport](https://github.com/google/binexport) with
+[BinDiff](https://github.com/google/bindiff) to compare additional compiled
+forms, and [VxSig](https://github.com/google/vxsig) to propose common byte
+patterns. Match analysis addresses to the original ELF ranges and review the
+patch before importing any bytes. External tool output is a source of
+candidates, not production evidence; the Factory and native validation above
+apply equally. None of these optional tools is a Scanner or CI dependency.

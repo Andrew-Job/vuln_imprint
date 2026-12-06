@@ -13,7 +13,10 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import NamedTuple
 
+from factory.hashing import sha256_file
 from factory.patterns import Pattern
 from factory.signature_identity import CVE_ID
 from tools.manual_rules import analyze_hex, normalized_hex
@@ -27,69 +30,73 @@ class SampleError(ValueError):
 
 
 def _executable_regions(path: Path) -> list[tuple[int, bytes]]:
-    data = path.read_bytes()
-    if (len(data) < 64 or data[:4] != b'\x7fELF' or data[4] != 2 or
-            data[5] != 1 or int.from_bytes(data[18:20], 'little') != 62):
-        raise SampleError(f'{path}: expected little-endian x86-64 ELF64')
+    # Use the same validated ELF policy as Factory: SHF_EXECINSTR sections,
+    # intersected with PF_X PT_LOAD for linked images. No second ELF parser.
+    from factory.elf import ELF, UnsupportedBinary
     try:
-        output = subprocess.check_output(
-            ['readelf', '-Wl', str(path)],
-            text=True,
-            stderr=subprocess.PIPE,
-            timeout=30)
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired,
-            FileNotFoundError) as exc:
-        raise SampleError(f'{path}: readelf failed: {exc}') from exc
-    regions = []
-    for line in output.splitlines():
-        fields = line.split()
-        if len(fields) < 8 or fields[0] != 'LOAD':
-            continue
-        # readelf -Wl: LOAD offset vaddr paddr filesz memsz flags align
-        if not any('E' in flag for flag in fields[6:-1]):
-            continue
-        try:
-            start, size = int(fields[1], 16), int(fields[4], 16)
-        except ValueError as exc:
-            raise SampleError(f'{path}: invalid readelf LOAD segment') from exc
-        if start < 0 or size < 0 or start + size > len(data):
-            raise SampleError(f'{path}: executable segment exceeds file bounds')
-        if size:
-            regions.append((start, data[start:start + size]))
-    if not regions:
-        raise SampleError(f'{path}: no executable PT_LOAD data')
-    return regions
+        return ELF(path).executable_ranges()
+    except UnsupportedBinary as exc:
+        raise SampleError(
+            f'{path}: expected little-endian x86-64 ELF64: {exc}') from exc
 
 
-def _patterns(args) -> tuple[str, list[Pattern]]:
+class RuleGroup(NamedTuple):
+    record_id: str | None
+    vulnerable: list[Pattern]
+    fixed: list[Pattern]
+
+
+def _patterns(args) -> tuple[str, list[RuleGroup]]:
     if args.pack:
         from tools.production_db import validate_source_pack
         pack_path = args.pack
         pack = json.loads(pack_path.read_text(encoding='utf-8'))
         if pack.get('cve') != args.cve:
             raise SampleError('pack CVE differs from requested CVE')
+        if args.fixed_hex:
+            raise SampleError('--fixed-hex requires --hex, not --pack')
         validate_source_pack(pack,
                              pack_path.parent / 'rules-exec.yar',
                              packfile=pack_path)
-        strings = [
-            rule['hex']
+        return ('existing-cve-pack', [
+            RuleGroup(
+                record['record_id'],
+                [Pattern.from_hex(rule['hex'])
+                 for rule in record['rules']], [
+                     Pattern.from_hex(rule['hex'])
+                     for rule in record.get('fixed_rules', [])
+                 ])
             for record in pack['records']
-            for rule in record['rules']
-        ]
-        return 'existing-cve-pack', [Pattern.from_hex(x) for x in strings]
+        ])
     strings = [normalized_hex(x) for x in args.hex]
+    fixed_strings = [normalized_hex(x) for x in args.fixed_hex or []]
     if not strings:
         raise SampleError('supply --hex (repeatable) or --pack')
-    for string in strings:
+    for string in strings + fixed_strings:
         length, fixed = analyze_hex(string)
         if length < 28 or fixed < 24:
             raise SampleError(
                 'each mask requires >=28 bytes and >=24 fixed bytes')
-    return 'proposed-hex', [Pattern.from_hex(x) for x in strings]
+    return ('proposed-hex', [
+        RuleGroup(None, [Pattern.from_hex(x) for x in strings],
+                  [Pattern.from_hex(x) for x in fixed_strings])
+    ])
 
 
-def evaluate(cve: str, manifest: Path, patterns: list[Pattern],
-             origin: str) -> dict:
+def evaluate(cve: str,
+             manifest: Path,
+             groups: list[RuleGroup],
+             origin: str,
+             *,
+             scanner: Path | None = None,
+             database: Path | None = None) -> dict:
+    if (scanner is None) != (database is None):
+        raise SampleError(
+            'both native scanner and compiled database are required')
+    if scanner is not None and any(group.record_id is None for group in groups):
+        raise SampleError('native comparison requires canonical pack records')
+    patterns = [p for group in groups for p in group.vulnerable]
+    fixed_patterns = [p for group in groups for p in group.fixed]
     if not CVE_ID.fullmatch(cve):
         raise SampleError('invalid CVE ID')
     specification = json.loads(manifest.read_text(encoding='utf-8'))
@@ -123,7 +130,7 @@ def evaluate(cve: str, manifest: Path, patterns: list[Pattern],
             raise SampleError(f'{sid}: missing binary path')
         path = Path(name).expanduser()
         if not path.is_absolute():
-            path = (manifest.resolve().parent / path).resolve()
+            path = manifest.resolve().parent / path
         if not path.is_file() or path.is_symlink():
             raise SampleError(f'{sid}: binary missing or symlink: {path}')
         with path.open('rb') as stream:
@@ -132,18 +139,44 @@ def evaluate(cve: str, manifest: Path, patterns: list[Pattern],
             raise SampleError(f'{sid}: SHA-256 mismatch')
         regions = _executable_regions(path)
         hit_details = []
-        for index, pattern in enumerate(patterns):
-            hit_details.extend({
-                'pattern_index': index,
-                'file_offset': offset
-            } for offset in pattern.search(regions))
+        fixed_hits = 0
+        raw_fixed_matches = []
+        pattern_base = 0
+        for group in groups:
+            for region in regions:
+                region_fixed_hits = 0
+                for index, pattern in enumerate(group.fixed):
+                    for offset in pattern.search([region]):
+                        region_fixed_hits += 1
+                        raw_fixed_matches.append({
+                            'record_id': group.record_id,
+                            'pattern': f'f{index}',
+                            'file_offset': offset
+                        })
+                fixed_hits += region_fixed_hits
+                # The native scanner evaluates each record independently
+                # within each executable range.
+                if region_fixed_hits:
+                    continue
+                for index, pattern in enumerate(group.vulnerable):
+                    for offset in pattern.search([region]):
+                        hit = {
+                            'pattern_index': pattern_base + index,
+                            'file_offset': offset
+                        }
+                        if group.record_id is not None:
+                            hit['record_id'] = group.record_id
+                            hit['pattern'] = f'v{index}'
+                            hit['length'] = len(pattern.data)
+                        hit_details.append(hit)
+            pattern_base += len(group.vulnerable)
         hit_details.sort(key=lambda h: (h['file_offset'], h['pattern_index']))
         expected = label == 'affected'
         observed = bool(hit_details)
         counts[label] += 1
         seen_ids.add(sid)
         seen_digests.add(digest)
-        results.append({
+        result = {
             'id': sid,
             'label': label,
             'sha256': digest,
@@ -151,7 +184,18 @@ def evaluate(cve: str, manifest: Path, patterns: list[Pattern],
             'expected_match': expected,
             'passed': observed == expected,
             'matches': hit_details,
-        })
+            'fixed_form_hits': fixed_hits,
+            'fixed_matches': raw_fixed_matches,
+        }
+        if scanner is not None:
+            actual_hits = native_matches(scanner, database, path, cve)
+            reference_hits = {(hit['record_id'], hit['pattern'],
+                               hit['file_offset'], hit['length'])
+                              for hit in hit_details}
+            result['native_matches'] = sorted(actual_hits)
+            result['native_agrees'] = actual_hits == reference_hits
+            result['passed'] = result['passed'] and result['native_agrees']
+        results.append(result)
     if not counts['affected'] or not counts['fixed'] or not counts['unrelated']:
         raise SampleError('affected, fixed and unrelated controls are required')
     # A preliminary screen need not have a large corpus, but never silently
@@ -163,25 +207,64 @@ def evaluate(cve: str, manifest: Path, patterns: list[Pattern],
         'cve':
             cve,
         'method':
-            'reference-match/executable-PT_LOAD',
+            'reference-match/executable-ELF-ranges',
         'source':
             origin,
-        'status':
-            'PASS_PRELIMINARY' if passed else 'FAIL_PRELIMINARY',
+        'status': ('PASS_NATIVE' if passed else 'FAIL_NATIVE')
+                  if scanner is not None else
+                  ('PASS_PRELIMINARY' if passed else 'FAIL_PRELIMINARY'),
         'native_yara_x_executed':
-            False,
+            scanner is not None,
         'production_admission':
             False,
         'counts':
             dict(sorted(counts.items())),
         'pattern_count':
             len(patterns),
+        'fixed_pattern_count':
+            len(fixed_patterns),
         'patterns_sha256':
             hashlib.sha256('\n'.join(
                 p.to_hex() for p in patterns).encode('ascii')).hexdigest(),
+        'rules_sha256':
+            hashlib.sha256(
+                json.dumps([{
+                    'record_id': group.record_id,
+                    'rules': [p.to_hex() for p in group.vulnerable],
+                    'fixed_rules': [p.to_hex() for p in group.fixed]
+                } for group in groups],
+                           sort_keys=True,
+                           separators=(',', ':')).encode('ascii')).hexdigest(),
         'results':
             results,
     }
+
+
+def native_matches(scanner: Path, database: Path, path: Path, cve: str) -> set:
+    """Compare exact native record, pattern, offset and length; fail closed."""
+    command = [
+        str(scanner.resolve()), 'scan', '--compiled',
+        str(database.resolve()), '--json',
+        str(path.resolve())
+    ]
+    proc = subprocess.run(command, capture_output=True, text=True, timeout=120)
+    if proc.returncode:
+        raise SampleError(
+            f'{path}: native scanner failed: {proc.stderr[-2000:]}')
+    report = json.loads(proc.stdout)
+    if (report.get('schema') != 'vulnimprint.scan.yarax.v2' or
+            report.get('engine') != 'yara-x' or report.get('errors') != 0 or
+            report.get('db_sha256') != sha256_file(database) or
+            report.get('truncated_files') != 0 or
+            len(report.get('results', [])) != 1 or
+            report['results'][0].get('error') is not None):
+        raise SampleError(f'{path}: incomplete or invalid native scan')
+    hits = [hit for hit in report['results'][0]['matches'] if hit['cve'] == cve]
+    if any(hit['executable'] is not True for hit in hits):
+        raise SampleError(
+            f'{path}: native executable-only scan returned data matches')
+    return {(hit['record_id'], hit['pattern'].lstrip('$'),
+             int(hit['file_offset'], 16), hit['length']) for hit in hits}
 
 
 def main(argv=None) -> int:
@@ -195,11 +278,41 @@ def main(argv=None) -> int:
     group.add_argument('--pack',
                        type=Path,
                        help='CVE pack.json and adjacent canonical YARA rules')
+    parser.add_argument('--fixed-hex',
+                        action='append',
+                        help='pattern of the fixed code (with --hex)')
+    parser.add_argument('--scanner',
+                        type=Path,
+                        help='native Scanner for exact comparison')
+    parser.add_argument(
+        '--database',
+        type=Path,
+        help='optional compiled DB; otherwise compile the pack with --scanner')
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args(argv)
     try:
-        source, patterns = _patterns(args)
-        result = evaluate(args.cve, args.samples, patterns, source)
+        source, groups = _patterns(args)
+        if args.scanner and not args.database:
+            if not args.pack:
+                raise SampleError('native comparison requires --pack')
+            from tools.production_db import compile_rules
+            with TemporaryDirectory(prefix='vulnimprint-sample-') as tmp:
+                database = Path(tmp) / 'candidate.yarc'
+                compile_rules(args.scanner.resolve(),
+                              args.pack.parent / 'rules-exec.yar', database)
+                result = evaluate(args.cve,
+                                  args.samples,
+                                  groups,
+                                  source,
+                                  scanner=args.scanner,
+                                  database=database)
+        else:
+            result = evaluate(args.cve,
+                              args.samples,
+                              groups,
+                              source,
+                              scanner=args.scanner,
+                              database=args.database)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(json.dumps(result, indent=2, sort_keys=True) +
                                '\n',
@@ -213,9 +326,10 @@ def main(argv=None) -> int:
                     'report': str(args.output)
                 },
                 sort_keys=True))
-        return 0 if result['status'] == 'PASS_PRELIMINARY' else 2
+        return 0 if result['status'] in ('PASS_PRELIMINARY',
+                                         'PASS_NATIVE') else 2
     except (OSError, ValueError, TypeError, KeyError,
-            subprocess.CalledProcessError) as exc:
+            subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         print(f'BINARY SAMPLE CHECK REJECTED: {exc}', file=sys.stderr)
         return 2
 

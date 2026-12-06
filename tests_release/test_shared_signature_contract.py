@@ -49,12 +49,9 @@ def _record(cve, key, channel="production", pattern=PATTERN):
     }
 
 
-def _write_cve(root: Path, cve: str, records=None, *, research=False):
+def _write_cve(root: Path, cve: str, records=None):
     folder = root / cve
     folder.mkdir()
-    if research:
-        (folder / "research.json").write_text(json.dumps({"cve": cve}))
-        return folder
     pack = _pack(cve, records or [_record(cve, "default")])
     (folder / "pack.json").write_text(json.dumps(pack))
     (folder / "rules-exec.yar").write_text(source_from_packs([pack]))
@@ -124,8 +121,6 @@ def test_duplicate_record_id_in_index_is_rejected_after_rehash(
     _write_cve(signatures, CVE_B, [_record(CVE_B, "default")])
     _write_cve(signatures, CVE_TEST,
                [_record(CVE_TEST, "test", channel="test")])
-    research_cve = "CVE-2026-88888"
-    _write_cve(signatures, research_cve, research=True)
 
     scanner = tmp_path / "scanner"
     scanner.write_text("native scanner stub")
@@ -157,11 +152,82 @@ def test_duplicate_record_id_in_index_is_rejected_after_rehash(
     # Re-signing the outer hashes cannot make a duplicate record ID valid.
     index["entries"][1]["record_id"] = index["entries"][0]["record_id"]
     (output / "index.json").write_text(json.dumps(index))
-    manifest = json.loads((output / "manifest.json").read_text())
-    manifest["artifacts"]["index.json"] = sha256_file(output / "index.json")
-    (output / "manifest.json").write_text(json.dumps(manifest))
     (output / "SHA256SUMS").write_text("".join(
-        f"{digest}  {name}\n"
-        for name, digest in sorted(manifest["artifacts"].items())))
+        f"{sha256_file(output / name)}  {name}\n"
+        for name in sorted(production_db.ARTIFACTS)))
     with pytest.raises(ReleaseRejected, match="duplicate database record ID"):
         production_db.verify_release(output)
+
+
+FIXED_PATTERN = "91 " * 27 + "91"
+
+
+def _with_fixed(cve, fixed=(FIXED_PATTERN,)):
+    record = _record(cve, "default", channel="test")
+    record["fixed_rules"] = [{
+        "id": f"{cve}-fixed-{index:02d}",
+        "hex": text,
+        "length": len(text.split()),
+        "fixed_bytes": sum("?" not in token for token in text.split()),
+    } for index, text in enumerate(fixed)]
+    return record
+
+
+def test_fixed_form_overrides_a_vulnerable_match_in_the_rule_condition():
+    source = source_from_packs([_pack(CVE_A, [_with_fixed(CVE_A)])])
+    assert "$v0 = {" in source and "$f0 = {" in source
+    assert "any of ($v*) and not any of ($f*)" in source
+    plain = source_from_packs([_pack(CVE_B, [_record(CVE_B, "default")])])
+    assert "$f0" not in plain and "    any of them\n" in plain
+
+
+@pytest.mark.parametrize("fixed", [[], [{"hex": "not hex"}], "90 90"])
+def test_malformed_fixed_rules_fail_closed(fixed):
+    record = _record(CVE_A, "default")
+    record["fixed_rules"] = fixed
+    with pytest.raises(ValueError):
+        source_from_packs([_pack(CVE_A, [record])])
+
+
+def test_fixed_patterns_obey_the_same_release_gate(tmp_path):
+    folder = _write_cve(tmp_path, CVE_A, [_with_fixed(CVE_A)])
+    pack = json.loads((folder / "pack.json").read_text())
+    production_db.validate_source_pack(pack,
+                                       folder / "rules-exec.yar",
+                                       packfile=folder / "pack.json")
+    weak = _with_fixed(CVE_B, fixed=("91 " * 10 + "91",))
+    folder = _write_cve(tmp_path, CVE_B, [weak])
+    with pytest.raises(ReleaseRejected, match="weak pattern"):
+        production_db.validate_source_pack(json.loads(
+            (folder / "pack.json").read_text()),
+                                           folder / "rules-exec.yar",
+                                           packfile=folder / "pack.json")
+
+
+def test_pattern_ids_are_unique_across_vulnerable_and_fixed_rules(tmp_path):
+    record = _with_fixed(CVE_A)
+    record["fixed_rules"][0]["id"] = record["rules"][0]["id"]
+    folder = _write_cve(tmp_path, CVE_A, [record])
+    with pytest.raises(ReleaseRejected, match="duplicate/invalid pattern ID"):
+        production_db.validate_source_pack(json.loads(
+            (folder / "pack.json").read_text()),
+                                           folder / "rules-exec.yar",
+                                           packfile=folder / "pack.json")
+
+
+def test_index_pattern_count_includes_fixed_form_patterns(tmp_path):
+    signatures = tmp_path / "signatures"
+    signatures.mkdir()
+    _write_cve(signatures, CVE_A, [_with_fixed(CVE_A)])
+    rows = production_db._record_rows(signatures, [CVE_A], "test")
+    assert [entry["pattern_count"] for entry, _ in rows] == [2]
+    record = _with_fixed(CVE_A)
+    record["channel"] = "production"
+    pack = _pack(CVE_A, [record])
+    folder = signatures / CVE_A
+    (folder / "pack.json").write_text(json.dumps(pack))
+    (folder / "rules-exec.yar").write_text(source_from_packs([pack]))
+    with pytest.raises(ReleaseRejected, match="unsafe in production"):
+        production_db.validate_source_pack(pack,
+                                           folder / "rules-exec.yar",
+                                           packfile=folder / "pack.json")

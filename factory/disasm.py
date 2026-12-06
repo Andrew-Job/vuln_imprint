@@ -74,8 +74,8 @@ def disassemble(
     """Decode executable code into relocation-aware instructions.
 
     symbols scopes decoding to named functions of an unstripped ELF;
-    address_ranges (virtual [start, end) pairs) scopes it for stripped
-    linked ELF files whose function bounds come from separate debug info.
+    address_ranges scopes it to [start, end) pairs in decoding coordinates:
+    virtual addresses for linked ELF and file offsets for ET_REL.
     Starting a range at a function's first byte keeps decoding aligned.
     """
     if max_instructions < 1:
@@ -164,7 +164,9 @@ def normalized_windows(instructions,
                        max_instructions=15,
                        min_bytes=MIN_PATTERN_BYTES,
                        max_bytes=96,
-                       min_fixed=MIN_FIXED_BYTES):
+                       min_fixed=MIN_FIXED_BYTES,
+                       *,
+                       deduplicate=True):
     """Extract contiguous instruction-aligned masked windows.
 
     No candidate is fabricated by replacing unknown instruction bytes with
@@ -192,7 +194,8 @@ def normalized_windows(instructions,
             atom = pat.atom()[1]
             if len(atom) < 6:
                 continue
-            if pat.to_hex() in seen:
-                continue
-            seen.add(pat.to_hex())
+            if deduplicate:
+                if pat.to_hex() in seen:
+                    continue
+                seen.add(pat.to_hex())
             yield pat, first.file_offset, n

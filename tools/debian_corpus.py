@@ -9,39 +9,63 @@ code: ``.deb`` members are unpacked with bounded, link-free extraction.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import io
 import json
 import os
 import re
 import shutil
+import subprocess
 import tarfile
 import tempfile
 import time
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from factory.hashing import sha256_file
 
 SNAPSHOT = 'https://snapshot.debian.org'
+# Serves the debug info of Debian packages by ELF build ID.
+DEBUGINFOD = 'https://debuginfod.debian.net'
+MAX_DEBUGINFO_BYTES = 1 << 30
 MAX_DEB_BYTES = 256 * 1024 * 1024
 MAX_MEMBER_BYTES = 512 * 1024 * 1024
-# A source package's version list grows with every upload, so a cached
-# copy is only trusted for a day. Per-version listings and package files
-# are immutable and never expire.
+# Source versions and binary-only rebuild listings can grow after upload.
+# Cache these for a day; verified content-addressed files stay immutable.
 LISTING_MAX_AGE = 24 * 60 * 60
 _NAME = re.compile(r'[a-z0-9][a-z0-9+.-]*\Z')
 _VERSION = re.compile(r'[A-Za-z0-9.+~:-]+\Z')
 
 
-def _sha1(data: bytes) -> str:
-    # snapshot.debian.org names files by SHA-1; used only as an archive
-    # identifier, never for security. SHA-256 is recorded separately.
-    return hashlib.sha1(data, usedforsecurity=False).hexdigest()
+def elf_build_id(path: Path) -> str | None:
+    """The GNU build ID of an ELF file, or None when it has none."""
+    from elftools.elf.elffile import ELFFile
+
+    with Path(path).open('rb') as stream:
+        section = ELFFile(stream).get_section_by_name('.note.gnu.build-id')
+        if section is None:
+            return None
+        for note in section.iter_notes():
+            if note['n_name'] == 'GNU' and note['n_type'] == 'NT_GNU_BUILD_ID':
+                return note['n_desc']
+    return None
 
 
-# HTTPS only: no file:, ftp: or other handlers are installed.
-_OPENER = urllib.request.build_opener(urllib.request.HTTPSHandler())
+class HTTPSOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    """Never allow a trusted HTTPS endpoint to downgrade its transfer."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlsplit(newurl).scheme != 'https':
+            raise urllib.error.HTTPError(req.full_url, code,
+                                         'non-HTTPS redirect rejected', headers,
+                                         fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(HTTPSOnlyRedirect())
 
 
 def _atomic_write(path: Path, data: bytes) -> None:
@@ -60,7 +84,11 @@ def _atomic_write(path: Path, data: bytes) -> None:
 
 
 class CorpusError(RuntimeError):
-    """A Debian artifact is unavailable or failed verification."""
+    """A package artifact is unavailable or failed verification."""
+
+
+class ArtifactUnavailable(CorpusError):
+    """The archive has no binary for this architecture or build ID."""
 
 
 def _order(char: str) -> int:
@@ -128,40 +156,115 @@ def compare_versions(left: str, right: str) -> int:
     return _compare_part(lu, ru) or _compare_part(lr, rr)
 
 
-def ar_members(data: bytes) -> dict[str, bytes]:
-    """Parse a Debian ``ar`` container (``.deb``) into name -> bytes."""
+def ar_entries(data: bytes) -> list[tuple[str, bytes]]:
+    """All members of an ``ar`` archive in order.
+
+    Handles the GNU long-name table and the BSD ``#1/N`` form, and skips the
+    symbol tables of static libraries. Names may repeat in static libraries.
+    """
     if not data.startswith(b'!<arch>\n'):
         raise CorpusError('not an ar archive')
-    members, offset = {}, 8
-    while offset + 60 <= len(data):
+    entries, long_names, offset = [], b'', 8
+    while offset < len(data):
+        if len(data) - offset < 60:
+            raise CorpusError('truncated ar member header')
         header = data[offset:offset + 60]
         if header[58:60] != b'`\n':
             raise CorpusError('corrupt ar header')
-        name = header[:16].decode('ascii').strip().rstrip('/')
+        try:
+            name = header[:16].decode('ascii').strip()
+        except UnicodeDecodeError as exc:
+            raise CorpusError('invalid ar member name') from exc
         try:
             size = int(header[48:58].decode('ascii').strip())
         except ValueError as exc:
             raise CorpusError('corrupt ar member size') from exc
         offset += 60
-        if size < 0 or offset + size > len(data) or name in members:
+        if size < 0 or offset + size > len(data):
+            raise CorpusError('corrupt ar member size')
+        body = data[offset:offset + size]
+        offset += size
+        if size & 1:
+            if data[offset:offset + 1] != b'\n':
+                raise CorpusError('missing or invalid ar member padding')
+            offset += 1
+        if name in ('/', '/SYM64/', '__.SYMDEF', '__.SYMDEF SORTED'):
+            continue  # symbol table
+        if name == '//':
+            long_names = body
+            continue
+        if re.fullmatch(r'/\d+', name):  # GNU long name: offset into the table
+            start = int(name[1:])
+            end = long_names.find(b'/\n', start)
+            if not 0 <= start < len(long_names) or end < 0:
+                raise CorpusError('corrupt ar long-name reference')
+            name = long_names[start:end].decode('utf-8', 'surrogateescape')
+        elif name.startswith(
+                '#1/'):  # BSD long name stored in front of the data
+            if not name[3:].isdigit() or int(name[3:]) > len(body):
+                raise CorpusError('corrupt ar long-name reference')
+            length = int(name[3:])
+            name, body = body[:length].rstrip(b'\0').decode(
+                'utf-8', 'surrogateescape'), body[length:]
+        else:
+            name = name.rstrip('/')
+        if not name or '\x00' in name:
+            raise CorpusError('invalid ar member name')
+        entries.append((name, body))
+    return entries
+
+
+def ar_members(data: bytes) -> dict[str, bytes]:
+    """Members of a Debian package container (``.deb``) by name."""
+    members: dict[str, bytes] = {}
+    for name, body in ar_entries(data):
+        if name in members:
             raise CorpusError('corrupt or duplicate ar member')
-        members[name] = data[offset:offset + size]
-        offset += size + (size & 1)
+        members[name] = body
     return members
+
+
+@contextmanager
+def _data_tar(deb: Path, payload: str, data: bytes):
+    if not payload.endswith('.zst'):
+        with tarfile.open(fileobj=io.BytesIO(data)) as archive:
+            yield archive
+        return
+    # dpkg-deb handles zstd without extracting paths or running package scripts.
+    # Bound the full decompressed stream, including non-regular tar entries.
+    with tempfile.TemporaryFile() as output:
+        with subprocess.Popen(['dpkg-deb', '--fsys-tarfile',
+                               str(deb)],
+                              stdout=subprocess.PIPE) as process:
+            try:
+                total = 0
+                while block := process.stdout.read(1 << 20):
+                    total += len(block)
+                    if total > 2 * MAX_MEMBER_BYTES:
+                        raise CorpusError('deb expands beyond the safety limit')
+                    output.write(block)
+                if process.wait():
+                    raise CorpusError(f'{deb}: dpkg-deb decompression failed')
+            finally:
+                if process.poll() is None:
+                    process.kill()
+        output.seek(0)
+        with tarfile.open(fileobj=output, mode='r:') as archive:
+            yield archive
 
 
 def extract_deb(deb: Path, destination: Path) -> list[Path]:
     """Unpack regular files of a ``.deb`` into *destination* safely."""
+    if Path(deb).stat().st_size > MAX_DEB_BYTES:
+        raise CorpusError('deb exceeds size limit')
     members = ar_members(Path(deb).read_bytes())
     payload = next((n for n in members if n.startswith('data.tar')), None)
     if payload is None:
         raise CorpusError('deb has no data.tar member')
-    if payload.endswith('.zst'):
-        raise CorpusError('zstd-compressed debs are not supported')
     destination = Path(destination).resolve()
     destination.mkdir(parents=True, exist_ok=True)
     written, total = [], 0
-    with tarfile.open(fileobj=io.BytesIO(members[payload])) as archive:
+    with _data_tar(Path(deb).resolve(), payload, members[payload]) as archive:
         for member in archive:
             if not member.isfile():
                 continue  # directories, symlinks and devices are never created
@@ -176,7 +279,12 @@ def extract_deb(deb: Path, destination: Path) -> list[Path]:
                 raise CorpusError(f'unsafe deb member: {member.name}')
             target.parent.mkdir(parents=True, exist_ok=True)
             source = archive.extractfile(member)
-            target.write_bytes(source.read())
+            if target.exists():
+                raise CorpusError(f'duplicate deb member: {member.name}')
+            with source, target.open('xb') as output:
+                shutil.copyfileobj(source, output, length=1 << 20)
+            if target.stat().st_size != member.size:
+                raise CorpusError(f'truncated deb member: {member.name}')
             written.append(target)
     return written
 
@@ -184,22 +292,78 @@ def extract_deb(deb: Path, destination: Path) -> list[Path]:
 class Snapshot:
     """Cached, hash-verifying client for snapshot.debian.org."""
 
+    download_roots = (SNAPSHOT, DEBUGINFOD)
+    debug_url = DEBUGINFOD
+
     def __init__(self, cache: Path, timeout: int = 120):
         self.cache = Path(cache)
         self.cache.mkdir(parents=True, exist_ok=True)
         self.timeout = timeout
 
-    def _fetch(self, url: str, limit: int) -> bytes:
-        if not url.startswith(SNAPSHOT + '/'):
-            raise CorpusError('only snapshot.debian.org is permitted')
+    def _transfer(self, url, limit, output, attempts=3):
+        """Stream a bounded HTTPS response; discard partial retries."""
+        if not url.startswith(tuple(
+                root + '/' for root in self.download_roots)):
+            hosts = ' and '.join(
+                urlsplit(root).netloc for root in self.download_roots)
+            raise CorpusError(f'only {hosts} are permitted')
+        failure = None
+        for _ in range(attempts):
+            output.seek(0)
+            output.truncate()
+            try:
+                with _OPENER.open(url, timeout=self.timeout) as reply:
+                    header = reply.headers.get('Content-Length')
+                    try:
+                        expected = int(header) if header is not None else None
+                    except ValueError as exc:
+                        raise CorpusError(
+                            f'{url}: invalid Content-Length') from exc
+                    if expected is not None and not 0 <= expected <= limit:
+                        raise CorpusError(f'{url}: invalid response length')
+                    size = 0
+                    while block := reply.read(1 << 20):
+                        size += len(block)
+                        if size > limit:
+                            raise CorpusError(
+                                f'{url}: response exceeds {limit} bytes')
+                        output.write(block)
+                if expected is not None and size != expected:
+                    failure = CorpusError(
+                        f'{url}: truncated ({size} of {expected} bytes)')
+                    continue
+                return
+            except urllib.error.HTTPError as exc:
+                failure = exc
+                if exc.code in (404, 410):
+                    raise ArtifactUnavailable(f'{url}: {exc}') from exc
+                if 400 <= exc.code < 500 or 300 <= exc.code < 400:
+                    break
+            except (urllib.error.URLError, TimeoutError, OSError,
+                    http.client.HTTPException) as exc:
+                failure = exc
+        raise CorpusError(f'{url}: {failure}') from failure
+
+    def _fetch(self, url: str, limit: int, attempts: int = 3) -> bytes:
+        """Small API responses only; binary artifacts stream to disk."""
+        output = io.BytesIO()
+        self._transfer(url, limit, output, attempts)
+        return output.getvalue()
+
+    def _download(self, url, limit, path, verify):
+        """Publish a complete artifact only after validating its identity."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle, name = tempfile.mkstemp(dir=path.parent, prefix='.tmp-')
+        temporary = Path(name)
         try:
-            with _OPENER.open(url, timeout=self.timeout) as reply:
-                data = reply.read(limit + 1)
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise CorpusError(f'{url}: {exc}') from exc
-        if len(data) > limit:
-            raise CorpusError(f'{url}: response exceeds {limit} bytes')
-        return data
+            with os.fdopen(handle, 'w+b') as output:
+                self._transfer(url, limit, output)
+                output.flush()
+                os.fsync(output.fileno())
+            verify(temporary)
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     def _json(self, path: str, max_age: float | None = None) -> dict:
         cached = self.cache / 'api' / (
@@ -224,14 +388,19 @@ class Snapshot:
         found.sort(key=_VersionKey)
         return found
 
-    def binary_packages(self, source: str, version: str) -> list[str]:
-        data = self._json(f'/mr/package/{source}/{version}/binpackages')
-        return sorted({row['name'] for row in data['result']})
+    def binary_packages(self, source: str,
+                        version: str) -> list[tuple[str, str]]:
+        if not _NAME.fullmatch(source) or not _VERSION.fullmatch(version):
+            raise ValueError('invalid source package name or version')
+        data = self._json(f'/mr/package/{source}/{version}/binpackages',
+                          LISTING_MAX_AGE)
+        # Binary-only rebuilds (binNMU) can have a distinct version.
+        return sorted({(row['name'], row['version']) for row in data['result']})
 
     def deb(self, binary: str, version: str, arch: str = 'amd64') -> Path:
         """Download one ``.deb`` (verified) and return its cached path."""
-        if not _NAME.fullmatch(binary):
-            raise ValueError('invalid binary package name')
+        if not _NAME.fullmatch(binary) or not _VERSION.fullmatch(version):
+            raise ValueError('invalid binary package name or version')
         data = self._json(f'/mr/binary/{binary}/{version}/binfiles')
         hashes = [
             r['hash'] for r in data['result'] if r['architecture'] == arch
@@ -240,6 +409,8 @@ class Snapshot:
             hashes = [
                 r['hash'] for r in data['result'] if r['architecture'] == 'all'
             ]
+        if not hashes:
+            raise ArtifactUnavailable(f'{binary} {version}: no {arch} file')
         if len(hashes) != 1:
             raise CorpusError(
                 f'{binary} {version}: {len(hashes)} candidate files for {arch}')
@@ -247,14 +418,52 @@ class Snapshot:
         if not re.fullmatch(r'[0-9a-f]{40}', digest):
             raise CorpusError('unexpected snapshot file hash')
         path = self.cache / 'debs' / f'{digest}.deb'
+
+        def verify(candidate):
+            with candidate.open('rb') as stream:
+                actual = hashlib.file_digest(
+                    stream,
+                    lambda: hashlib.sha1(usedforsecurity=False)).hexdigest()
+            if actual != digest:
+                raise CorpusError(f'{binary} {version}: SHA-1 mismatch')
+
         if path.is_file():
-            if _sha1(path.read_bytes()) == digest:
+            try:
+                verify(path)
+                return path
+            except CorpusError:
+                path.unlink()
+        try:
+            self._download(f'{SNAPSHOT}/file/{digest}', MAX_DEB_BYTES, path,
+                           verify)
+        except ArtifactUnavailable as exc:
+            raise CorpusError(
+                f'{binary} {version}: listed file unavailable') from exc
+        return path
+
+    def debuginfo(self, identifier: str) -> Path | None:
+        """Debug file for an ELF build ID from debuginfod, or None.
+
+        The answer is content-addressed by build ID, and the downloaded file is
+        accepted only when it carries the requested ID.
+        """
+        if not re.fullmatch(r'[0-9a-f]{20,64}', identifier):
+            return None
+        path = self.cache / 'debuginfod' / f'{identifier}.debug'
+        if path.is_file():
+            if _build_id_of(path) == identifier:
                 return path
             path.unlink()
-        blob = self._fetch(f'{SNAPSHOT}/file/{digest}', MAX_DEB_BYTES)
-        if _sha1(blob) != digest:
-            raise CorpusError(f'{binary} {version}: SHA-1 mismatch')
-        _atomic_write(path, blob)
+
+        def verify(candidate):
+            if _build_id_of(candidate) != identifier:
+                raise CorpusError('debug file build ID mismatch')
+
+        try:
+            self._download(f'{self.debug_url}/buildid/{identifier}/debuginfo',
+                           MAX_DEBUGINFO_BYTES, path, verify)
+        except ArtifactUnavailable:
+            return None
         return path
 
     def unpack(self, binary: str, version: str, arch: str = 'amd64') -> Path:
@@ -273,7 +482,10 @@ class Snapshot:
         staging_root.mkdir(parents=True, exist_ok=True)
         staging = Path(tempfile.mkdtemp(dir=staging_root, prefix='.tmp-'))
         try:
-            extract_deb(deb, staging)
+            try:
+                extract_deb(deb, staging)
+            except (tarfile.TarError, EOFError) as exc:
+                raise CorpusError(f'{deb}: invalid data.tar member') from exc
             _write_manifest(staging, digest)
             if target.exists():
                 shutil.rmtree(target)
@@ -321,6 +533,13 @@ def _tree_matches(root: Path, deb_sha256: str) -> bool:
             for name, meta in manifest['files'].items())
     except (OSError, ValueError, KeyError, TypeError):
         return False
+
+
+def _build_id_of(path: Path) -> str | None:
+    try:
+        return elf_build_id(path)
+    except Exception:  # not an ELF file: treat as a failed download
+        return None
 
 
 class _VersionKey:

@@ -325,6 +325,45 @@ int main(void) { return vulnerable_looking_data[0] == 0; }
             r for r in collection['results'] if r['file'].endswith('/affected')
         ]
         assert len(scanned) == 1 and len(scanned[0]['matches']) == 3, scanned
+        # Rootfs scanning filters non-ELF files without staging or following
+        # symlinks; malformed ELF magic is still an explicit scan error.
+        rootfs = tmp / 'rootfs'
+        rootfs.mkdir()
+        program = rootfs / 'program\nwith spaces'
+        shutil.copy2(elf['affected'], program)
+        (rootfs / 'script').write_text('#!/bin/sh\n')
+        (rootfs / 'link').symlink_to(program)
+        (rootfs / 'directory-link').symlink_to(collection_dir)
+        os.mkfifo(rootfs / 'fifo')
+        mixed = scan(scanner, '--compiled', str(compiled), '--rootfs', '--json',
+                     str(rootfs))
+        matches(mixed, 3)
+        assert mixed['results'][0]['file_bytes_hex'] == os.fsencode(
+            program).hex()
+        (rootfs / 'truncated').write_bytes(b'\x7fELF')
+        incomplete = run(str(scanner),
+                         'scan',
+                         '--compiled',
+                         str(compiled),
+                         '--rootfs',
+                         '--json',
+                         str(rootfs),
+                         check=False)
+        assert incomplete.returncode == 2, incomplete
+        report = json.loads(incomplete.stdout)
+        assert len(report['results']) == 2 and report['errors'] == 1, report
+        empty = tmp / 'non-elf-tree'
+        empty.mkdir()
+        (empty / 'text').write_text('not ELF')
+        result = run(str(scanner),
+                     'scan',
+                     '--compiled',
+                     str(compiled),
+                     '--rootfs',
+                     str(empty),
+                     check=False)
+        assert result.returncode == 2 and 'no ELF files' in result.stderr
+
         broken = tmp / 'invalid.yarc'
         broken.write_bytes(b'Not a serialized YARA-X DB!')
         invalid = run(str(scanner),

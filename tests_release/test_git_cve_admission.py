@@ -34,26 +34,17 @@ def test_test_and_production_records_are_valid_without_quality_labels(tmp_path):
     assert check(tmp_path) == ['CVE-2026-12345', 'CVE-2026-67890']
 
 
-def test_research_only_cve_remains_in_source_catalog(tmp_path):
+def test_cve_directory_requires_machine_record(tmp_path):
     target = project(tmp_path)
     cve = 'CVE-2026-99999'
     folder = target / cve
     folder.mkdir()
-    (folder / 'research.json').write_text(json.dumps({'cve': cve}))
-    assert check(tmp_path) == []
-
-
-def test_untracked_research_directory_cannot_enter_main(tmp_path):
-    project(tmp_path)
-    (tmp_path / 'research' / 'catalog_recent').mkdir(parents=True)
-    with pytest.raises(ReleaseRejected, match='untracked research'):
+    with pytest.raises(ReleaseRejected,
+                       match='expected pack.json and rules-exec.yar'):
         check(tmp_path)
-
-
-def test_fork_research_directory_cannot_enter_main(tmp_path):
-    project(tmp_path)
-    (tmp_path / 'cve_queue').mkdir()
-    with pytest.raises(ReleaseRejected, match='untracked research'):
+    (folder / 'research.json').write_text(json.dumps({'cve': cve}))
+    with pytest.raises(ReleaseRejected,
+                       match='expected pack.json and rules-exec.yar'):
         check(tmp_path)
 
 

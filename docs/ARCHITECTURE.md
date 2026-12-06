@@ -9,13 +9,13 @@ and translate findings to original file offsets. Scanning does not execute
 or emulate the target.
 
 ```text
-Factory (Python): Debian binary pairs, patch mapping, disassembly, mask mining
+Factory (Python): Debian/Ubuntu pairs and multi-compiler source builds, patch mapping, mask mining
       |
       v
-signatures/CVE-*/: research.json or pack.json + rules-exec.yar
+signatures/CVE-*/: pack.json + rules-exec.yar
       |
       v
-Git source checks -> YARA-X test database -> native integration checks
+Git source checks -> compile YARA-X rules -> native integration checks
       |
       v
 production_db assemble (production records only)
@@ -66,7 +66,7 @@ the display-oriented `file` value. Errors and truncated results are explicit.
 
 ## CVE records and release assembly
 
-A CVE may own zero or more independent records, each with a canonical
+A CVE owns one or more independent records, each with a canonical
 `record_sha256`, platform profile, alternative machine patterns and channel
 `test` or `production`. Reusing the same bytes for another CVE requires a
 separately owned record. Channel selection determines database inclusion,
@@ -75,12 +75,12 @@ separately owned record. Channel selection determines database inclusion,
 The Factory derives candidate windows from affected/fixed binary pairs
 (`tools.mask_miner`) and screens masks on real ELF controls
 (`tools.binary_samples`). `production_db assemble` is the release database
-builder and reads records from the Git source tree; Factory output is research
-input, not a distributable database.
+builder and reads records from the signature source tree. Factory reports
+contain candidate masks; the compiled database contains the selected records.
 
 Each release couples the native Scanner and a compiled production database.
 Build/test jobs and publication jobs have separate privileges; release
-publication verifies the complete artifact set. See [Database](DATABASE.md),
+publication attaches attestations to the product archive, SBOM and checksums. See [Database](DATABASE.md),
 [Development](DEVELOPMENT.md) and [Release verification](RELEASE_SIGNING.md).
 
 A machine-code match is evidence that bytes match a particular detection rule;

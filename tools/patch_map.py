@@ -1,7 +1,7 @@
 """Map an upstream source patch onto the machine code of a built binary.
 
 The patch's *pre-image* line ranges are translated through the DWARF line
-table of a debug-symbol file (Debian ``-dbgsym``) into virtual addresses, and
+table of a matching debug-symbol file into virtual addresses, and
 those addresses are grouped by the ELF function symbol that contains them.
 The result is evidence of *where the vulnerable source lines were compiled*;
 it is a localisation aid, not proof that a derived mask is semantically right.
@@ -37,7 +37,6 @@ class PatchMapping:
     functions: list[FunctionRange] = field(default_factory=list)
     line_addresses: set[int] = field(default_factory=set)
     unmatched_files: list[str] = field(default_factory=list)
-    function_names: list[str] = field(default_factory=list)
 
 
 def _is_code_path(path: str) -> bool:
@@ -65,7 +64,7 @@ def patched_function_names(text: str) -> set[str]:
     names, current = set(), None
     for line in text.splitlines():
         match = _FILE.match(line)
-        if match and not line.startswith('--- /dev/null'):
+        if match:
             current = match.group(1) if _is_code_path(match.group(1)) else None
             continue
         if current and line.startswith('@@'):
@@ -90,7 +89,7 @@ def parse_patch(text: str) -> dict[str, list[tuple[int, int]]]:
     current = None
     for line in text.splitlines():
         match = _FILE.match(line)
-        if match and not line.startswith('--- /dev/null'):
+        if match:
             path = match.group(1)
             keep = _is_code_path(path)
             current = path if keep else None
@@ -114,9 +113,26 @@ def _function_symbols(elf: ELFFile) -> list[FunctionRange]:
             if (symbol['st_info']['type'] == 'STT_FUNC' and
                     symbol['st_size'] > 0 and
                     isinstance(symbol['st_shndx'], int) and symbol.name):
+                if not 0 <= symbol['st_shndx'] < elf.num_sections():
+                    continue
+                code = elf.get_section(symbol['st_shndx'])
+                # Separate debug files (-dbgsym, debuginfod) keep the symbols
+                # of code sections whose bytes are stripped (SHT_NOBITS), so
+                # only a relocatable object needs the bytes to be present.
+                if not code['sh_flags'] & 0x4 or (code['sh_type']
+                                                  == 'SHT_NOBITS' and
+                                                  elf['e_type'] == 'ET_REL'):
+                    continue
                 start = int(symbol['st_value'])
-                found[(start, start + int(symbol['st_size']))] = symbol.name
-    return sorted((FunctionRange(n, s, e) for (s, e), n in found.items()),
+                size = int(symbol['st_size'])
+                base = 0 if elf['e_type'] == 'ET_REL' else int(code['sh_addr'])
+                relative = start - base
+                if relative < 0 or size > int(code['sh_size']) - relative:
+                    continue
+                if elf['e_type'] == 'ET_REL':
+                    start += int(code['sh_offset'])
+                found[(start, start + size, symbol.name)] = symbol.name
+    return sorted((FunctionRange(n, s, e) for (s, e, _), n in found.items()),
                   key=lambda f: f.start)
 
 
@@ -136,7 +152,7 @@ def _line_rows(elf: ELFFile):
         version = program.header['version']
         for entry in program.get_entries():
             state = entry.state
-            if state is None or state.end_sequence:
+            if state is None or state.end_sequence or state.line is None:
                 continue
             index = state.file if version >= 5 else state.file - 1
             if not 0 <= index < len(files):
@@ -147,20 +163,40 @@ def _line_rows(elf: ELFFile):
             yield state.address, PurePosixPath(name).name, state.line
 
 
-def map_patch(debug_file: Path, patch_text: str) -> PatchMapping:
-    """Translate a patch's removed/anchored lines into functions and VAs."""
+def map_patch(
+    debug_file: Path,
+    patch_text: str,
+    extra_names: frozenset[str] = frozenset()) -> PatchMapping:
+    """Translate a patch's removed/anchored lines into functions and VAs.
+
+    ``extra_names`` adds functions the patch does not name but that contain
+    the patched code, such as the callers a static function was inlined into.
+    """
     wanted: dict[str, list[tuple[int, int]]] = {}
     for path, ranges in parse_patch(patch_text).items():
         wanted.setdefault(PurePosixPath(path).name, []).extend(ranges)
     mapping = PatchMapping()
     with Path(debug_file).open('rb') as stream:
         elf = ELFFile(stream)
-        if not elf.has_dwarf_info():
-            raise ValueError('debug file has no DWARF information')
         functions = _function_symbols(elf)
         starts = [f.start for f in functions]
         seen_files = set()
-        for address, name, line in _line_rows(elf):
+        # ET_REL DWARF line addresses may be section-relative. Without
+        # section identity, multiple executable sections are ambiguous.
+        # Use named symbols only in that case, never assign a line to the
+        # wrong function. With a single section translate to file offsets.
+        base = 0
+        use_lines = elf.has_dwarf_info()
+        if elf['e_type'] == 'ET_REL':
+            code = [
+                s for s in elf.iter_sections() if s['sh_flags'] &
+                0x4 and s['sh_size'] and s['sh_type'] != 'SHT_NOBITS'
+            ]
+            use_lines = use_lines and len(code) == 1
+            if use_lines:
+                base = int(code[0]['sh_offset'])
+        for address, name, line in (_line_rows(elf) if use_lines else ()):
+            address += base
             ranges = wanted.get(name)
             if not ranges:
                 continue
@@ -174,12 +210,11 @@ def map_patch(debug_file: Path, patch_text: str) -> PatchMapping:
         if index >= 0 and functions[index].start <= address < functions[
                 index].end:
             chosen[functions[index].start] = functions[index]
-        # Primary selector: symbols named by the patch (compiler clones such as
-        # name.isra.0/name.cold are the same source function).
-        names = patched_function_names(patch_text)
-        for function in functions:
-            if function.name.split('.')[0] in names:
-                chosen[function.start] = function
-        mapping.function_names = sorted(names)
+    # Primary selector: symbols named by the patch (compiler clones such as
+    # name.isra.0/name.cold are the same source function).
+    names = patched_function_names(patch_text) | set(extra_names)
+    for function in functions:
+        if function.name.split('.')[0] in names:
+            chosen[function.start] = function
     mapping.functions = sorted(chosen.values(), key=lambda f: f.start)
     return mapping

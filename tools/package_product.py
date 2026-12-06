@@ -65,7 +65,8 @@ def write_reproducible_archive(root: Path, output: Path) -> None:
 def build_product(database: Path, scanner: Path, version: str, out: Path):
     if not TAG.fullmatch(version):
         raise ReleaseRejected('invalid release version')
-    verify_release(database, scanner=scanner)
+    if verify_release(database, scanner=scanner)['channel'] != 'production':
+        raise ReleaseRejected('packaging requires a production database')
     if not scanner.is_file() or not os.access(scanner, os.X_OK):
         raise ReleaseRejected('native scanner missing')
     with tempfile.TemporaryDirectory(prefix='vulnimprint-pkg-') as tmp:

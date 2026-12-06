@@ -38,7 +38,7 @@ def test_product_archive_contains_self_contained_layout(tmp_path, monkeypatch):
     monkeypatch.setattr(package_product, "__file__",
                         str(root / "tools/package_product.py"))
     monkeypatch.setattr(package_product, "verify_release",
-                        lambda *a, **k: {"status": "PASS"})
+                        lambda *a, **k: {"channel": "production"})
 
     def fake_tool(argv, **kwargs):
         if argv[0] == "readelf":
@@ -81,7 +81,8 @@ def test_product_fails_when_bundled_runtime_cannot_be_verified(
     root = _synthetic_project(tmp_path)
     monkeypatch.setattr(package_product, "__file__",
                         str(root / "tools/package_product.py"))
-    monkeypatch.setattr(package_product, "verify_release", lambda *a, **k: None)
+    monkeypatch.setattr(package_product, "verify_release",
+                        lambda *a, **k: {"channel": "production"})
     db = tmp_path / "db"
     db.mkdir()
     scanner = tmp_path / "scanner"
@@ -109,7 +110,8 @@ def test_product_rejects_dynamic_yara_x_dependency(tmp_path, monkeypatch):
     root = _synthetic_project(tmp_path)
     monkeypatch.setattr(package_product, '__file__',
                         str(root / 'tools/package_product.py'))
-    monkeypatch.setattr(package_product, 'verify_release', lambda *a, **k: None)
+    monkeypatch.setattr(package_product, 'verify_release',
+                        lambda *a, **k: {"channel": "production"})
     db = tmp_path / 'db'
     db.mkdir()
     scanner = tmp_path / 'scanner'

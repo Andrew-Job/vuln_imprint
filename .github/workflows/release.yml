@@ -43,6 +43,11 @@ jobs:
           python -m tools.production_db assemble --signatures signatures \
             --channel production --output release-output/db \
             --scanner build/scanner/vulnimprint-scan
+      - name: Test the compiled production database
+        run: |
+          python -m scripts.check_native_cve_signatures \
+            --scanner build/scanner/vulnimprint-scan \
+            --database release-output/db/database.yarc
       - name: Determine next release from the compiled production database
         id: version
         env:
@@ -54,22 +59,16 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
-          cmake --install build --prefix "$PWD/native-install"
           mkdir -p dist
           SOURCE_DATE_EPOCH="$(git show -s --format=%ct "$GITHUB_SHA")" \
             python -m tools.package_product --database release-output/db \
-            --scanner native-install/bin/vulnimprint-scan \
+            --scanner build/scanner/vulnimprint-scan \
             --version "$VERSION" --output dist/vulnimprint-linux-x86_64.tar.gz
           bash scripts/install_syft.sh
           python -m tools.create_sbom \
             --product dist/vulnimprint-linux-x86_64.tar.gz \
             --syft "$HOME/.local/bin/syft" --output dist/SBOM.spdx.json
-          python -m tools.release_approval create --database release-output/db \
-            --tag "$VERSION" --source-commit "$GITHUB_SHA" \
-            --asset dist/vulnimprint-linux-x86_64.tar.gz \
-            --asset dist/SBOM.spdx.json \
-            --output dist/release-contents.json
-          (cd dist && sha256sum *.tar.gz *.json > SHA256SUMS)
+          (cd dist && sha256sum vulnimprint-linux-x86_64.tar.gz SBOM.spdx.json > SHA256SUMS)
       - name: Clean installed product smoke (no build environment)
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -134,5 +133,5 @@ jobs:
         run: |
           gh release create "$VERSION" --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" --title "VulnImprint $VERSION" \
-            --notes "Native YARA-X Scanner and production CVE signatures. SBOM, provenance and composition metadata attached." \
-            dist/*.tar.gz dist/release-contents.json dist/SBOM.spdx.json dist/SHA256SUMS
+            --notes "Native YARA-X Scanner and production CVE signatures. SBOM and provenance attached." \
+            dist/*.tar.gz dist/SBOM.spdx.json dist/SHA256SUMS

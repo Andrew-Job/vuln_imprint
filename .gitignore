@@ -10,7 +10,7 @@ release-output/
 dist/
 native-install/
 specimens/
-work/
+.work/
 db/
 
 # Native build artifacts

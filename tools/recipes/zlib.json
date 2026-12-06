@@ -1,0 +1,6 @@
+{
+  "name": "zlib",
+  "repository": "madler/zlib",
+  "build": ["./configure --static", "make -j2 libz.a"],
+  "archives": ["libz.a"]
+}
