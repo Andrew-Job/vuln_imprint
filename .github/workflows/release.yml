@@ -38,6 +38,8 @@ jobs:
       - name: Build pinned official YARA-X and native scanner
         run: |
           bash scripts/bootstrap_yarax.sh
+      - name: Install pinned Python requirements
+        run: python -m pip install -r requirements-factory.txt
       - name: Compile all production-channel CVE records
         run: |
           python -m tools.production_db assemble --signatures signatures \
