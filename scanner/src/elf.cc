@@ -1,5 +1,6 @@
-// ELFIO decodes ELF structures; VulnImprint validates trust boundaries and
-// selects only file-backed executable regions for its scanning contract.
+// Find the code of an ELF file. The goal is to scan every byte that can run,
+// not to validate the file: only the headers that select those bytes are read.
+// ELFIO provides the ELF structure and constant definitions.
 #include "vulnimprint/elf.h"
 
 #include <algorithm>
@@ -8,12 +9,10 @@
 #include <cstdint>
 #include <cstring>
 #include <elfio/elfio.hpp>
-#include <ios>
-#include <istream>
 #include <limits>
 #include <stdexcept>
-#include <streambuf>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace vulnimprint {
@@ -27,60 +26,13 @@ static_assert(sizeof(Elf64_Ehdr) == 64);
 static_assert(sizeof(Elf64_Phdr) == 56);
 static_assert(sizeof(Elf64_Shdr) == 64);
 constexpr std::uint16_t kExtendedCount = 0xffff;
-constexpr std::uint16_t kUndefinedSection = 0;
 constexpr std::size_t kClassIndex = 4;
 constexpr std::size_t kDataIndex = 5;
-constexpr std::size_t kVersionIndex = 6;
-
-// ELFIO requires a seekable istream. C++20 does not have std::ispanstream,
-// so provide a read-only view of the already validated input buffer.
-// No second full-size string or stream buffer is allocated.
-class MemoryStreamBuf final : public std::streambuf {
-   public:
-    explicit MemoryStreamBuf(const std::vector<std::uint8_t>& bytes) {
-        auto* begin =
-            reinterpret_cast<char*>(const_cast<std::uint8_t*>(bytes.data()));
-        setg(begin, begin, begin + bytes.size());
-    }
-
-   protected:
-    pos_type seekoff(off_type offset, std::ios_base::seekdir direction,
-                     std::ios_base::openmode mode) override {
-        if ((mode & std::ios_base::in) == 0) return pos_type(off_type(-1));
-        const auto length = egptr() - eback();
-        const auto current = gptr() - eback();
-        off_type base = 0;
-        switch (direction) {
-            case std::ios_base::beg:
-                break;
-            case std::ios_base::cur:
-                base = current;
-                break;
-            case std::ios_base::end:
-                base = length;
-                break;
-            default:
-                return pos_type(off_type(-1));
-        }
-        // Compare before adding to avoid signed integer overflow.
-        if (offset < -base || offset > length - base) {
-            return pos_type(off_type(-1));
-        }
-        const auto next = base + offset;
-        setg(eback(), eback() + next, egptr());
-        return pos_type(next);
-    }
-
-    pos_type seekpos(pos_type position, std::ios_base::openmode mode) override {
-        return seekoff(static_cast<off_type>(position), std::ios_base::beg,
-                       mode);
-    }
-};
-
-struct HeaderCounts {
-    std::uint64_t sections;
-    std::uint64_t segments;
-};
+constexpr std::size_t kMachineOffset = 18;
+constexpr std::size_t kMaxSections = 100000;
+constexpr std::size_t kMaxSegments = 10000;
+// Segments are mapped in whole pages.
+constexpr std::uint64_t kPage = 4096;
 
 void VerifyFileSpan(std::size_t file_size, std::uint64_t offset,
                     std::uint64_t length) {
@@ -89,219 +41,149 @@ void VerifyFileSpan(std::size_t file_size, std::uint64_t offset,
     }
 }
 
-void VerifyTable(std::size_t file_size, std::uint64_t offset,
-                 std::uint64_t count, std::uint64_t item_size) {
-    if (count == 0) return;
-    if (item_size == 0 || offset > file_size ||
-        count > (file_size - offset) / item_size) {
-        throw std::runtime_error("Truncated or oversized ELF header table");
+// Copy one header table after checking that it lies inside the file.
+template <typename Header>
+std::vector<Header> ReadTable(const std::vector<std::uint8_t>& file,
+                              std::uint64_t offset, std::uint64_t count,
+                              std::size_t entry_size, std::size_t maximum) {
+    if (offset == 0 || entry_size != sizeof(Header) || count > maximum ||
+        offset > file.size() ||
+        count > (file.size() - offset) / sizeof(Header)) {
+        throw std::runtime_error("Invalid ELF header table");
     }
+    std::vector<Header> table(count);
+    if (count != 0) {
+        std::memcpy(table.data(), file.data() + offset, count * sizeof(Header));
+    }
+    return table;
 }
 
-// Preflight *only* the two header tables before passing untrusted bytes into
-// ELFIO. ELFIO 3.12's load() does not propagate every load_sections() failure.
-// This is a bounds check, not a second ELF parser or a disassembler.
-HeaderCounts PreflightTables(const std::vector<std::uint8_t>& file) {
-    if (file.size() < sizeof(Elf64_Ehdr) || file.size() > (1ULL << 30)) {
-        throw std::runtime_error("Truncated or oversized ELF file");
-    }
-    Elf64_Ehdr header{};
-    std::memcpy(&header, file.data(), sizeof(header));
-    if (std::memcmp(header.e_ident,
-                    "\x7f"
-                    "ELF",
-                    4) != 0 ||
-        header.e_ident[kClassIndex] != ELFIO::ELFCLASS64 ||
-        header.e_ident[kDataIndex] != ELFIO::ELFDATA2LSB ||
-        header.e_ident[kVersionIndex] != ELFIO::EV_CURRENT ||
-        header.e_ehsize != sizeof(Elf64_Ehdr)) {
-        throw std::runtime_error("Invalid ELF64 header");
-    }
-    if (header.e_shoff != 0 && header.e_shentsize != sizeof(Elf64_Shdr)) {
-        throw std::runtime_error("Invalid ELF section-header size");
-    }
-    if (header.e_shoff == 0 && header.e_shnum != 0) {
-        throw std::runtime_error("Missing ELF section-header table");
-    }
-    if (header.e_phnum != 0 &&
-        (header.e_phoff == 0 || header.e_phentsize != sizeof(Elf64_Phdr))) {
-        throw std::runtime_error("Invalid ELF program-header table");
-    }
+// Section zero holds the counts that do not fit the file header.
+Elf64_Shdr SectionZero(const std::vector<std::uint8_t>& file,
+                       const Elf64_Ehdr& header) {
+    return ReadTable<Elf64_Shdr>(file, header.e_shoff, 1, header.e_shentsize, 1)
+        .front();
+}
 
-    std::uint64_t sections = header.e_shnum;
-    std::uint64_t segments = header.e_phnum;
-    const bool needs_section_zero = (header.e_shoff != 0 && sections == 0) ||
-                                    header.e_phnum == kExtendedCount ||
-                                    header.e_shstrndx == kExtendedCount;
-    Elf64_Shdr section_zero{};
-    if (needs_section_zero) {
-        if (header.e_shoff == 0 || header.e_shentsize != sizeof(Elf64_Shdr)) {
-            throw std::runtime_error("Missing ELF extended-numbering section");
+// Relocatable objects have no segments: the sections say what is code.
+std::vector<Segment> SectionRegions(const std::vector<std::uint8_t>& file,
+                                    const Elf64_Ehdr& header) {
+    std::uint64_t count = header.e_shnum;
+    if (count == 0) count = SectionZero(file, header).sh_size;
+    std::vector<Segment> regions;
+    for (const auto& section : ReadTable<Elf64_Shdr>(
+             file, header.e_shoff, count, header.e_shentsize, kMaxSections)) {
+        if ((section.sh_flags & ELFIO::SHF_EXECINSTR) == 0 ||
+            section.sh_type == ELFIO::SHT_NULL ||
+            section.sh_type == ELFIO::SHT_NOBITS || section.sh_size == 0) {
+            continue;
         }
-        VerifyTable(file.size(), header.e_shoff, 1, sizeof(Elf64_Shdr));
-        std::memcpy(&section_zero, file.data() + header.e_shoff,
-                    sizeof(section_zero));
+        VerifyFileSpan(file.size(), section.sh_offset, section.sh_size);
+        regions.push_back({static_cast<std::size_t>(section.sh_offset),
+                           static_cast<std::size_t>(section.sh_size),
+                           std::nullopt});
     }
-    if (header.e_shoff != 0 && sections == 0) sections = section_zero.sh_size;
-    if (header.e_phnum == kExtendedCount) segments = section_zero.sh_info;
-    if (sections > 100000 || segments > 10000) {
-        throw std::runtime_error("ELF header count exceeds safety limit");
-    }
-    if (header.e_shoff != 0 && sections == 0) {
-        throw std::runtime_error("Empty ELF section-header table");
-    }
-    if (header.e_shstrndx == kExtendedCount) {
-        if (section_zero.sh_link >= sections) {
-            throw std::runtime_error("Invalid extended section-name index");
+    return regions;
+}
+
+// Linked images run what PF_X PT_LOAD maps. Section headers are ignored: the
+// loader does not read them, so they cannot be used to hide code.
+std::vector<Segment> SegmentRegions(const std::vector<std::uint8_t>& file,
+                                    const Elf64_Ehdr& header) {
+    std::uint64_t count = header.e_phnum;
+    if (count == kExtendedCount) count = SectionZero(file, header).sh_info;
+    if (count == 0) throw std::runtime_error("No ELF program headers");
+    std::vector<Segment> regions;
+    for (const auto& segment : ReadTable<Elf64_Phdr>(
+             file, header.e_phoff, count, header.e_phentsize, kMaxSegments)) {
+        if (segment.p_type != ELFIO::PT_LOAD ||
+            (segment.p_flags & ELFIO::PF_X) == 0 || segment.p_filesz == 0) {
+            continue;
         }
-    } else if (header.e_shstrndx != kUndefinedSection &&
-               header.e_shstrndx >= sections) {
-        throw std::runtime_error("Invalid section-name index");
+        VerifyFileSpan(file.size(), segment.p_offset, segment.p_filesz);
+        const std::uint64_t begin = segment.p_offset & ~(kPage - 1);
+        const std::uint64_t last = segment.p_offset + segment.p_filesz;
+        const std::uint64_t end = std::min<std::uint64_t>(
+            file.size(), (last + kPage - 1) & ~(kPage - 1));
+        const std::uint64_t lead = segment.p_offset - begin;
+        std::optional<std::uint64_t> address;
+        if (segment.p_vaddr >= lead &&
+            segment.p_vaddr - lead <=
+                std::numeric_limits<std::uint64_t>::max() - (end - begin)) {
+            address = segment.p_vaddr - lead;
+        }
+        regions.push_back({static_cast<std::size_t>(begin),
+                           static_cast<std::size_t>(end - begin), address});
     }
-    VerifyTable(file.size(), header.e_shoff, sections, sizeof(Elf64_Shdr));
-    VerifyTable(file.size(), header.e_phoff, segments, sizeof(Elf64_Phdr));
-    return {sections, segments};
+    return regions;
+}
+
+// Join overlapping ranges so no byte is scanned or reported twice.
+std::vector<Segment> Merge(std::vector<Segment> regions) {
+    std::sort(regions.begin(), regions.end(),
+              [](const Segment& left, const Segment& right) {
+                  return left.offset < right.offset;
+              });
+    std::vector<Segment> merged;
+    for (const auto& next : regions) {
+        if (merged.empty() ||
+            next.offset >= merged.back().offset + merged.back().length) {
+            merged.push_back(next);
+            continue;
+        }
+        Segment& last = merged.back();
+        // Two mappings of the same bytes leave no single virtual address.
+        if (!last.vaddr || !next.vaddr ||
+            *next.vaddr - *last.vaddr != next.offset - last.offset) {
+            last.vaddr.reset();
+        }
+        last.length =
+            std::max(last.offset + last.length, next.offset + next.length) -
+            last.offset;
+    }
+    return merged;
+}
+
+std::vector<Segment> CodeRegions(const std::vector<std::uint8_t>& file) {
+    Elf64_Ehdr header{};
+    if (file.size() < sizeof(header)) {
+        throw std::runtime_error("Truncated ELF header");
+    }
+    std::memcpy(&header, file.data(), sizeof(header));
+    if (header.e_ident[kClassIndex] != ELFIO::ELFCLASS64 ||
+        header.e_ident[kDataIndex] != ELFIO::ELFDATA2LSB) {
+        throw std::runtime_error("Unexpected ELF class or byte order");
+    }
+    return Merge(header.e_type == ELFIO::ET_REL ? SectionRegions(file, header)
+                                                : SegmentRegions(file, header));
 }
 
 }  // namespace
 
-std::vector<Segment> executable_regions(const std::vector<std::uint8_t>& file) {
-    const auto header_counts = PreflightTables(file);
-    // Do not reopen the filesystem path: the scanner has already size-limited
-    // and read the original regular file with O_NOFOLLOW.
-    MemoryStreamBuf buffer(file);
-    std::istream stream(&buffer);
-    ELFIO::elfio reader;
-    if (!reader.load(stream)) {
-        throw std::runtime_error("Invalid ELF structure");
+Image inspect_image(const std::vector<std::uint8_t>& file) {
+    if (file.size() < 4 || std::memcmp(file.data(),
+                                       "\x7f"
+                                       "ELF",
+                                       4) != 0) {
+        throw std::runtime_error("Not an ELF file");
     }
-    if (reader.sections.size() != header_counts.sections ||
-        reader.segments.size() != header_counts.segments) {
-        throw std::runtime_error("ELFIO did not load all declared headers");
+    Image image;
+    // Only the machine field decides: the Linux loader checks it, but not the
+    // class or byte-order bytes, so those cannot mark a program as foreign.
+    if (file.size() >= kMachineOffset + 2 &&
+        (file[kMachineOffset] != ELFIO::EM_X86_64 ||
+         file[kMachineOffset + 1] != 0)) {
+        image.skipped = "not an x86-64 ELF";
+        return image;
     }
-    if (reader.get_class() != ELFIO::ELFCLASS64 ||
-        reader.get_encoding() != ELFIO::ELFDATA2LSB ||
-        reader.get_machine() != ELFIO::EM_X86_64 ||
-        reader.get_elf_version() != ELFIO::EV_CURRENT) {
-        throw std::runtime_error(
-            "Only little-endian ELF64 x86-64 is supported");
+    try {
+        image.regions = CodeRegions(file);
+    } catch (const std::runtime_error& error) {
+        image.unparsed = error.what();
+        return image;
     }
-    const auto type = reader.get_type();
-    if (type != ELFIO::ET_EXEC && type != ELFIO::ET_DYN &&
-        type != ELFIO::ET_REL) {
-        throw std::runtime_error("Unsupported ELF type");
-    }
-
-    // Check *all* loaded section and PT_LOAD file spans, not merely selected
-    // executable ones. A corrupt unrelated section must not be silently
-    // ignored.
-    for (const auto& section : reader.sections) {
-        if (section->get_type() != ELFIO::SHT_NOBITS &&
-            section->get_type() != ELFIO::SHT_NULL) {
-            VerifyFileSpan(file.size(), section->get_offset(),
-                           section->get_size());
-        }
-    }
-    for (const auto& segment : reader.segments) {
-        if (segment->get_type() == ELFIO::PT_LOAD) {
-            if (segment->get_file_size() > segment->get_memory_size()) {
-                throw std::runtime_error("ELF PT_LOAD filesz exceeds memsz");
-            }
-            VerifyFileSpan(file.size(), segment->get_offset(),
-                           segment->get_file_size());
-        }
-    }
-
-    std::vector<Segment> regions;
-    if (type == ELFIO::ET_REL) {
-        for (const auto& section : reader.sections) {
-            if ((section->get_flags() & ELFIO::SHF_EXECINSTR) == 0 ||
-                section->get_type() == ELFIO::SHT_NULL ||
-                section->get_type() == ELFIO::SHT_NOBITS ||
-                section->get_size() == 0) {
-                continue;
-            }
-            regions.push_back({static_cast<std::size_t>(section->get_offset()),
-                               static_cast<std::size_t>(section->get_size()),
-                               std::nullopt});
-        }
-    } else {
-        // Prefer executable sections when section headers are present. PF_X
-        // alone does not guarantee that every byte is executable code: a
-        // combined RX segment can also contain read-only constants.
-        if (reader.sections.size() != 0) {
-            for (const auto& section : reader.sections) {
-                if ((section->get_flags() & ELFIO::SHF_EXECINSTR) == 0 ||
-                    section->get_type() == ELFIO::SHT_NULL ||
-                    section->get_type() == ELFIO::SHT_NOBITS ||
-                    section->get_size() == 0) {
-                    continue;
-                }
-                const auto section_va = section->get_address();
-                const auto section_offset = section->get_offset();
-                const auto section_end = section_offset + section->get_size();
-                for (const auto& segment : reader.segments) {
-                    if (segment->get_type() != ELFIO::PT_LOAD ||
-                        (segment->get_flags() & ELFIO::PF_X) == 0 ||
-                        segment->get_file_size() == 0) {
-                        continue;
-                    }
-                    const auto segment_offset = segment->get_offset();
-                    const auto segment_end =
-                        segment_offset + segment->get_file_size();
-                    // A section may straddle a file-backed PT_LOAD boundary.
-                    // Scan only the intersection, not the entire section and
-                    // not a larger RX segment containing inert data.
-                    const auto begin = std::max(section_offset, segment_offset);
-                    const auto end = std::min(section_end, segment_end);
-                    if (begin >= end) continue;
-                    const auto section_delta = begin - section_offset;
-                    const auto segment_delta = begin - segment_offset;
-                    const auto limit =
-                        std::numeric_limits<std::uint64_t>::max();
-                    if (section_delta > limit - section_va ||
-                        segment_delta >
-                            limit - segment->get_virtual_address()) {
-                        throw std::runtime_error(
-                            "ELF virtual address overflow");
-                    }
-                    const auto section_address = section_va + section_delta;
-                    const auto segment_address =
-                        segment->get_virtual_address() + segment_delta;
-                    if (section_address != segment_address) {
-                        throw std::runtime_error(
-                            "Executable section has inconsistent PT_LOAD "
-                            "mapping");
-                    }
-                    if (end - begin - 1 > limit - section_address) {
-                        throw std::runtime_error(
-                            "ELF virtual address overflow");
-                    }
-                    regions.push_back({static_cast<std::size_t>(begin),
-                                       static_cast<std::size_t>(end - begin),
-                                       section_address});
-                }
-            }
-        } else {
-            // Sectionless/fully stripped ELF still supports segment scanning.
-            // Treat these bytes as potentially containing embedded data.
-            for (const auto& segment : reader.segments) {
-                if (segment->get_type() != ELFIO::PT_LOAD ||
-                    (segment->get_flags() & ELFIO::PF_X) == 0 ||
-                    segment->get_file_size() == 0) {
-                    continue;
-                }
-                regions.push_back(
-                    {static_cast<std::size_t>(segment->get_offset()),
-                     static_cast<std::size_t>(segment->get_file_size()),
-                     segment->get_virtual_address()});
-            }
-        }
-    }
-    if (regions.empty()) {
-        throw std::runtime_error("No executable ELF regions found");
-    }
-    return regions;
+    if (image.regions.empty()) image.skipped = "no executable code";
+    return image;
 }
 
 }  // namespace vulnimprint

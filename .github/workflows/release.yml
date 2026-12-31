@@ -10,6 +10,7 @@ jobs:
   # Source build has read-only repository access.
   # It has no permission to publish releases or mint OIDC credentials.
   build-and-validate:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     permissions:

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace vulnimprint {
@@ -16,10 +17,17 @@ struct Segment {
     std::optional<std::uint64_t> vaddr;
 };
 
-// Validate the currently supported ELF64 x86-64 input and return
-// file-backed executable regions. A new architecture requires a new adapter
-// and independently validated signature profile.
-std::vector<Segment> executable_regions(const std::vector<std::uint8_t>& file);
+// What to scan in one ELF file. At most one of the two reasons is set.
+struct Image {
+    std::vector<Segment> regions;
+    std::string skipped;   // no x86-64 code here: nothing to scan
+    std::string unparsed;  // headers unreadable: scan the whole file
+};
+
+// Select the bytes a loader or linker would treat as x86-64 code. Throws
+// std::runtime_error for input without the ELF magic. A new architecture
+// requires a new adapter and independently validated signature profile.
+Image inspect_image(const std::vector<std::uint8_t>& file);
 
 }  // namespace vulnimprint
 

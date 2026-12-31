@@ -47,19 +47,26 @@ of the distributed packages.
 
 ## Executable-range policy: ELF backend
 
-The ELF implementation uses ELFIO to parse executable metadata:
+The Scanner selects the bytes that can run, using the ELF structure definitions
+provided by ELFIO:
 
-- `ET_REL`: bytes of sections with `SHF_EXECINSTR`.
-- `ET_EXEC` and `ET_DYN`: file-backed intersections of `SHF_EXECINSTR`
-  sections and `PT_LOAD` segments marked `PF_X`, including partial overlaps.
-- `ET_EXEC` and `ET_DYN` without section headers: file-backed ranges of
-  executable `PT_LOAD` segments. These ranges can also contain non-code bytes.
+- Linked images (`ET_EXEC`, `ET_DYN` and other non-object types): the file-backed
+  part of each executable `PT_LOAD` segment, widened to whole pages as the Linux
+  loader maps it. Section headers are not consulted.
+- `ET_REL` object files: bytes of sections with `SHF_EXECINSTR`.
+
+Factory selects the same bytes when it validates masks.
+
+| Input | Result |
+|---|---|
+| ELF for another architecture, or without executable code | Listed as skipped |
+| x86-64 ELF whose headers cannot be read | The whole file is scanned: matches are reported, and the file is listed as an error |
+| A file that is not ELF, given to `scan` directly | Error |
 
 Offsets refer to the original file. Virtual addresses are reported only when
 unambiguously mapped; an `ET_REL` file offset is not a linked virtual address.
-The ELF backend reports malformed or unrecognized ELF inputs as diagnostics.
-Diagnostic `--all-sections` scans the complete validated ELF and classifies
-findings by executable-range membership.
+Diagnostic `--all-sections` scans the complete file and classifies findings by
+executable-range membership.
 
 The JSON schema is `vulnimprint.scan.yarax.v2`. Every machine-rule finding
 identifies its CVE, independent `record_id`, pattern and file offset. The

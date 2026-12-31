@@ -217,8 +217,7 @@ int main(void) { return vulnerable_looking_data[0] == 0; }
                  str(elf['fixed'])), 0)
 
         # --all-sections is not an escape hatch to a raw-byte scanner.
-        # An unsupported file or architecture must yield an explicit error
-        # and a nonzero process status even if it happens to contain a hit.
+        # A scan that could read no x86-64 ELF ends with a nonzero status.
         invalid_target = tmp / 'not-elf.bin'
         invalid_target.write_bytes(bytes.fromhex(MARKER))
         wrong_arch = tmp / 'wrong-arch.elf'
@@ -226,7 +225,8 @@ int main(void) { return vulnerable_looking_data[0] == 0; }
         with wrong_arch.open('r+b') as image:
             image.seek(18)
             image.write(b'\x03\x00')  # EM_386, not x86-64
-        for target in (invalid_target, wrong_arch):
+        for target, errors, skipped in ((invalid_target, 1, 0), (wrong_arch, 0,
+                                                                 1)):
             for switch in ((), ('--all-sections',)):
                 invalid_scan = run(str(scanner),
                                    'scan',
@@ -237,11 +237,29 @@ int main(void) { return vulnerable_looking_data[0] == 0; }
                                    str(target),
                                    check=False)
                 assert invalid_scan.returncode == 2, invalid_scan
-                error_report = json.loads(invalid_scan.stdout)
-                assert error_report['errors'] == 1, error_report
-                assert len(error_report['results']) == 1, error_report
-                assert error_report['results'][0]['error'], error_report
-                assert error_report['results'][0]['matches'] == [], error_report
+                report = json.loads(invalid_scan.stdout)
+                assert report['errors'] == errors, report
+                assert report['files_skipped'] == skipped, report
+                assert report['results'][0]['matches'] == [], report
+
+        # Unreadable headers: the whole file is scanned, matches are kept and
+        # the report stays incomplete.
+        damaged = tmp / 'damaged.elf'
+        damaged.write_bytes(elf['affected'].read_bytes())
+        with damaged.open('r+b') as image:
+            image.seek(32)
+            image.write(b'\xff' * 8)  # program header offset
+        broken_scan = run(str(scanner),
+                          'scan',
+                          '--compiled',
+                          str(compiled),
+                          '--json',
+                          str(damaged),
+                          check=False)
+        assert broken_scan.returncode == 2, broken_scan
+        row = json.loads(broken_scan.stdout)['results'][0]
+        assert 'whole file scanned' in row['error'], row
+        assert len(row['matches']) == 3, row
 
         # Linux filenames can contain arbitrary bytes except NUL and slash.
         # JSON must remain valid UTF-8 and retain an unambiguous raw path.

@@ -2,7 +2,7 @@
 
 ## Recursive Git checkout
 
-The native YARA-X engine and the ELFIO C++ parser are **separate Git submodules**, not floating `git clone --branch` invocations. Every VulnImprint commit records the exact upstream Git commit as a gitlink (`mode 160000`) and repeats it in `external/DEPENDENCIES.json` for automated consistency checks.
+The native YARA-X engine and the ELFIO C++ library are **separate Git submodules**, not floating `git clone --branch` invocations. Every VulnImprint commit records the exact upstream Git commit as a gitlink (`mode 160000`) and repeats it in `external/DEPENDENCIES.json` for automated consistency checks.
 
 ```bash
 git clone --recurse-submodules https://github.com/Andrew-Job/vuln_imprint.git

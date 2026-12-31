@@ -15,6 +15,8 @@ from elftools.elf.elffile import ELFFile
 from elftools.elf.sections import SymbolTableSection
 from elftools.elf.relocation import RelocationSection
 
+_PAGE = 4096
+
 
 class UnsupportedBinary(ValueError):
     """Input is not a supported ELF image or contains unsafe ranges."""
@@ -133,10 +135,6 @@ class ELF:
                         pieces.append((mapped_va, start, end - start))
                     if pieces:
                         self._mapped_sections[name] = pieces
-                if self._file.num_sections() and not self._mapped_sections:
-                    raise NoExecutableCode(
-                        'no file-backed executable sections in executable segments'
-                    )
         except (ELFError, EOFError, IndexError, OverflowError,
                 ValueError) as exc:
             if isinstance(exc, UnsupportedBinary):
@@ -150,18 +148,27 @@ class ELF:
             raise UnsupportedBinary(f'ELF range outside file: {self.path}')
 
     def executable_ranges(self) -> list[tuple[int, bytes]]:
-        """File-offset-based ranges used by the Factory reference matcher."""
+        """The bytes the native Scanner scans, as (file offset, data).
+
+        Objects: executable sections. Linked images: PF_X PT_LOAD segments in
+        whole pages. Overlapping ranges are joined, as in scanner/src/elf.cc.
+        """
         if self.kind == 1:
-            blocks = list(self.sections.values())
-        elif self._file.num_sections():
-            blocks = [
-                piece for pieces in self._mapped_sections.values()
-                for piece in pieces
-            ]
+            spans = [(offset, offset + size)
+                     for _, offset, size in self.sections.values()
+                     if size]
         else:
-            blocks = self.segments
-        return [(offset, self.raw[offset:offset + size])
-                for _, offset, size in blocks]
+            spans = [(offset - offset % _PAGE,
+                      min(len(self.raw),
+                          (offset + size + _PAGE - 1) // _PAGE * _PAGE))
+                     for _, offset, size in self.segments]
+        merged: list[list[int]] = []
+        for begin, end in sorted(spans):
+            if merged and begin < merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], end)
+            else:
+                merged.append([begin, end])
+        return [(begin, self.raw[begin:end]) for begin, end in merged]
 
     def code_regions(self) -> list[tuple[str, int, int, bytes]]:
         """(section, VA, file offset, code), suitable for machine-code decoding."""
