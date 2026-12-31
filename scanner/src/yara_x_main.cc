@@ -25,6 +25,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -220,6 +221,7 @@ struct Report {
     std::string file;
     std::vector<Hit> hits;
     std::string error;
+    std::string skipped;  // why there was nothing to scan
     bool truncated = false;
 };
 struct CallbackState {
@@ -373,8 +375,8 @@ struct Config {
     unsigned threads = 1;
     std::size_t max_hits = 2000;
     std::size_t max_per_pattern = 256;
-    std::uint64_t timeout_seconds = 10;
-    std::uintmax_t max_file = 128ULL * 1024 * 1024;
+    std::uint64_t timeout_seconds = 60;
+    std::uintmax_t max_file = 512ULL * 1024 * 1024;
 };
 void usage() {
     std::cerr << "Usage:\n"
@@ -384,7 +386,8 @@ void usage() {
               << "  vulnimprint-scan scan "
                  "(--rules rules.yar [--rules ...] | --compiled base.yarc) "
                  "[--recursive | --rootfs] [--threads N] [--all-sections] "
-                 "[--json] FILE_OR_DIRECTORY\n";
+                 "[--max-file-mib N] [--timeout SECONDS] [--json] "
+                 "FILE_OR_DIRECTORY\n";
 }
 
 Config parse(int argc, char** argv) {
@@ -425,7 +428,7 @@ Config parse(int argc, char** argv) {
             config.timeout_seconds = parse_uint(take(), 120, option);
         } else if (option == "--max-file-mib") {
             config.max_file =
-                parse_uint(take(), 256, option) * 1024ULL * 1024ULL;
+                parse_uint(take(), 4096, option) * 1024ULL * 1024ULL;
         } else if (option.starts_with("--")) {
             throw std::runtime_error("unknown option " + option);
         } else if (config.target.empty()) {
@@ -475,15 +478,40 @@ std::vector<fs::path> discover(const fs::path& target, bool recursive,
                 "directory scan incomplete: non-regular entry " +
                 entry.path().string());
         }
-        if (rootfs && !has_elf_magic(entry.path())) return;
+        if (rootfs) {
+            try {
+                if (!has_elf_magic(entry.path())) return;
+            } catch (const std::runtime_error&) {
+                // Unreadable: keep it, so the report records the error.
+            }
+        }
         paths.push_back(entry.path());
         if (paths.size() > 10000) {
             throw std::runtime_error("too many files (limit 10000)");
         }
     };
     if (recursive) {
-        for (const auto& entry : fs::recursive_directory_iterator(target)) {
-            add_entry(entry);
+        std::vector<fs::path> pending{target};
+        while (!pending.empty()) {
+            const fs::path directory = std::move(pending.back());
+            pending.pop_back();
+            std::error_code error;
+            fs::directory_iterator entries(directory, error);
+            if (error) {
+                if (!rootfs) {
+                    throw fs::filesystem_error("cannot read directory",
+                                               directory, error);
+                }
+                paths.push_back(directory);  // reported as a per-file error
+                continue;
+            }
+            for (const auto& entry : entries) {
+                if (!entry.is_symlink() && entry.is_directory()) {
+                    pending.push_back(entry.path());
+                } else {
+                    add_entry(entry);
+                }
+            }
         }
     } else {
         for (const auto& entry : fs::directory_iterator(target)) {
@@ -512,13 +540,17 @@ Report process(const fs::path& path, YRX_SCANNER* scanner,
         context.max_per_pattern = config.max_per_pattern;
         context.truncated = false;
         context.failed = false;
-        // Even the diagnostic whole-file mode only accepts a supported ELF;
-        // it does not turn unknown formats into successful clean scans.
-        const auto regions = vulnimprint::executable_regions(bytes);
-        context.executable_regions = &regions;
-        if (config.executable_only) {
+        // Even the diagnostic whole-file mode only accepts ELF input; it does
+        // not turn unknown formats into successful clean scans.
+        const auto image = vulnimprint::inspect_image(bytes);
+        if (!image.skipped.empty()) {
+            report.skipped = image.skipped;
+            return report;
+        }
+        context.executable_regions = &image.regions;
+        if (config.executable_only && image.unparsed.empty()) {
             // Only code ranges are scanned, never DWARF or read-only data.
-            for (const auto& region : regions) {
+            for (const auto& region : image.regions) {
                 if (std::chrono::steady_clock::now() >= deadline) {
                     throw std::runtime_error("per-file deadline exceeded");
                 }
@@ -544,6 +576,11 @@ Report process(const fs::path& path, YRX_SCANNER* scanner,
             }
         }
         report.truncated = context.truncated;
+        if (!image.unparsed.empty()) {
+            // Matches are kept, but the absence of one is not conclusive.
+            report.error = "ELF headers not readable, whole file scanned: " +
+                           image.unparsed;
+        }
         // A CVE may own several records whose patterns are all named $v0...;
         // the record (rule) and length must break ties so output is
         // deterministic and matches the Python adapter's ordering.
@@ -598,6 +635,12 @@ void print_report(std::ostream& output, const Report& report) {
     } else {
         output << vulnimprint::JsonString(report.error);
     }
+    output << ",\"skipped\":";
+    if (report.skipped.empty()) {
+        output << "null";
+    } else {
+        output << vulnimprint::JsonString(report.skipped);
+    }
     output << ",\"truncated\":" << (report.truncated ? "true" : "false")
            << ",\"matches\":[";
     for (std::size_t index = 0; index < report.hits.size(); ++index) {
@@ -611,11 +654,13 @@ void print_json(const std::vector<Report>& results, std::size_t rules_count,
                 unsigned threads, const std::string& database_sha256,
                 const std::string& database_version) {
     std::size_t errors = 0;
+    std::size_t skipped = 0;
     std::size_t truncated = 0;
     std::size_t hits = 0;
     std::set<std::string> unique_cves;
     for (const auto& result : results) {
         if (!result.error.empty()) ++errors;
+        if (!result.skipped.empty()) ++skipped;
         if (result.truncated) ++truncated;
         hits += result.hits.size();
         for (const auto& hit : result.hits) {
@@ -626,8 +671,9 @@ void print_json(const std::vector<Report>& results, std::size_t rules_count,
     output << "{\"schema\":\"vulnimprint.scan.yarax.v2\""
            << ",\"engine\":\"yara-x\",\"rules\":" << rules_count
            << ",\"threads\":" << threads
-           << ",\"files_scanned\":" << results.size()
-           << ",\"errors\":" << errors << ",\"truncated_files\":" << truncated
+           << ",\"files_scanned\":" << results.size() - skipped
+           << ",\"files_skipped\":" << skipped << ",\"errors\":" << errors
+           << ",\"truncated_files\":" << truncated
            << ",\"pattern_hits\":" << hits
            << ",\"cve_count\":" << unique_cves.size() << ",\"unique_cves\":[";
     bool first = true;
@@ -771,6 +817,12 @@ int main(int argc, char** argv) {
             for (const auto& report : reports) {
                 std::cout << report.file << ": " << report.hits.size()
                           << " pattern hit(s)";
+                std::set<std::string> cves;
+                for (const auto& hit : report.hits) cves.insert(hit.issue);
+                for (const auto& cve : cves) std::cout << ' ' << cve;
+                if (!report.skipped.empty()) {
+                    std::cout << " SKIPPED: " << report.skipped;
+                }
                 if (!report.error.empty()) {
                     std::cout << " ERROR: " << report.error;
                 }
@@ -785,7 +837,11 @@ int main(int argc, char** argv) {
             reports.begin(), reports.end(), [](const Report& report) {
                 return !report.error.empty() || report.truncated;
             });
-        return incomplete ? 2 : 0;
+        // Skipping some files is normal; skipping all of them scanned nothing.
+        const bool nothing_scanned = std::all_of(
+            reports.begin(), reports.end(),
+            [](const Report& report) { return !report.skipped.empty(); });
+        return incomplete || nothing_scanned ? 2 : 0;
     } catch (const std::exception& error) {
         std::cerr << "vulnimprint-scan: " << error.what() << '\n';
         return 2;

@@ -1,7 +1,10 @@
 #!/bin/sh
 # Dependency-free user entrypoint for the supported Linux release bundle.
 set -eu
-here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+# Resolve a symlinked launcher, e.g. one placed in /usr/local/bin.
+self=$0
+[ ! -L "$self" ] || self=$(readlink -f -- "$self")
+here=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd -P)
 command_name=${0##*/}
 root=$(dirname -- "$here")
 scanner="$here/vulnimprint-scan"
@@ -35,8 +38,12 @@ run_scanner() {
 workdir=
 container=
 cleanup() {
-  [ -z "$container" ] || docker rm -f "$container" >/dev/null 2>&1 || true
-  [ -z "$workdir" ] || rm -rf -- "$workdir"
+  [ -z "$container" ] || docker rm -f -v "$container" >/dev/null 2>&1 || true
+  if [ -n "$workdir" ]; then
+    # Images may hold read-only directories.
+    chmod -R u+rwX -- "$workdir" 2>/dev/null || true
+    rm -rf -- "$workdir" || true
+  fi
 }
 trap cleanup EXIT
 trap 'exit 129' HUP
@@ -94,7 +101,8 @@ case "${1:-}" in
     done
     workdir=$(mktemp -d "${TMPDIR:-/tmp}/vulnimprint-image.XXXXXX")
     # The scanner implements x86-64 only, so the image is exported for that platform.
-    container=$(docker create --platform linux/amd64 -- "$image") || {
+    # The command is never run; it lets images without CMD be created.
+    container=$(docker create --platform linux/amd64 -- "$image" /none) || {
       printf 'VulnImprint: cannot create a container from %s\n' "$image" >&2
       exit 2
     }
@@ -106,6 +114,8 @@ case "${1:-}" in
     tar --no-same-owner --no-same-permissions --no-overwrite-dir \
       -xf "$workdir/image.tar" -C "$workdir/rootfs"
     rm -f "$workdir/image.tar"
+    # The scan is by the current user: make every extracted file readable.
+    chmod -R u+rwX -- "$workdir/rootfs"
     scan_tree "$workdir/rootfs" "$@"
     ;;
   version)

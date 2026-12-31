@@ -317,7 +317,7 @@ def build(spec, recipe, repo, output, images):
                     result = run_with_retry(args,
                                             timeout=1800,
                                             reset=reset_output)
-                    (destination / 'build.log').write_bytes(result)
+                    write_log(destination / 'build.log', result)
                     row['compiler_banner'] = read_small(destination /
                                                         'compiler.txt')
                     row['compiler_version'] = read_small(destination /
@@ -359,6 +359,14 @@ def build(spec, recipe, repo, output, images):
                     manifest['failed'].append({'id': ident, 'error': error})
                 write_json(output / 'manifest.json', manifest)
     return manifest
+
+
+def write_log(path, data):
+    """Create *path* anew: the build may have left a link to a host file."""
+    path.unlink(missing_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    with os.fdopen(os.open(path, flags, 0o644), 'wb') as stream:
+        stream.write(data)
 
 
 def read_small(path):

@@ -3,7 +3,8 @@
 ## Reference native build environment
 
 The release CI uses Ubuntu 24.04 x86-64, a C++20 compiler, CMake, Ninja,
-`pkg-config`, OpenSSL development headers, GNU binutils, Python 3.12+,
+`pkg-config`, OpenSSL development headers, GNU binutils, Clang with its
+libFuzzer and sanitizer runtimes (for `make test-native`), Python 3.12+,
 Rust 1.99.1, `cargo-c` 0.10.26 and the pinned Git submodules ELFIO 3.12 and
 YARA-X 1.23.0. The native Scanner uses
 the official YARA-X C API.

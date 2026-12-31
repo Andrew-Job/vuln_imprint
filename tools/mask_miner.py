@@ -122,7 +122,7 @@ def fix_diffs(cve: str) -> list[dict]:
     if not CVE_ID.fullmatch(cve):
         raise ValueError('invalid CVE identifier')
     urls = _reference_urls(cve)
-    found = []
+    found, unavailable = [], []
     for url in urls:
         if match := _PULL.fullmatch(url):
             endpoint = 'repos/{}/{}/pulls/{}'.format(*match.groups())
@@ -139,8 +139,13 @@ def fix_diffs(cve: str) -> list[dict]:
                               check=False,
                               env=_gh_env())
         if proc.returncode or len(proc.stdout) > MAX_DIFF_BYTES:
+            unavailable.append(url)
             continue
         found.append({'url': url, 'diff': proc.stdout})
+    if unavailable:  # half of a fix would anchor masks to half of the change
+        raise CorpusError('fix diffs could not be fetched: ' +
+                          ', '.join(unavailable) +
+                          '; check gh access or give "diffs" in a --job file')
     return found
 
 
@@ -229,6 +234,13 @@ def collect_controls(snap: Snapshot, exclude_source: str) -> ControlCorpus:
                     'error': str(exc)
                 })
                 continue
+            if not paths:
+                failures.append({
+                    'source': source,
+                    'version': version,
+                    'form': form,
+                    'error': 'no code for this architecture'
+                })
             for path in paths:
                 try:
                     regions.extend(_regions(path))
@@ -769,6 +781,11 @@ def mine(job: dict, cache: Path, *, snap=None, controls=None) -> dict:
         archive_objects(snap, source, version)
         for version in job.get('other_affected', [])
     ]
+    for form, before, after in (('shared', affected_objects, fixed_objects),
+                                ('static', affected_members, fixed_members)):
+        if before and not after:
+            raise CorpusError(f'{source} {job["fixed"]}: no {form} code to '
+                              'screen the masks against')
     fixed_shared_regions = _all_regions(fixed_objects)
     fixed_archive_regions = _all_regions(path for _, path in fixed_members)
     fixed_regions = [*fixed_shared_regions, *fixed_archive_regions]
@@ -949,6 +966,13 @@ def mine_builds(job: dict, cache: Path) -> dict:
         version: build_regions(snap, job['source'], version)
         for version in versions
     }
+    empty = [
+        version for version, forms in regions.items()
+        if not any(data for ranges in forms.values() for _, data in ranges)
+    ]
+    if empty:
+        raise CorpusError('no code found for affected builds: ' +
+                          ', '.join(empty))
     result['coverage'] = {}
     affected_ranges = [
         region for r in regions.values() for form_regions in r.values()
@@ -1161,6 +1185,8 @@ def main(argv=None) -> int:
         outcome = (mine_source_builds if 'source_builds' in job else
                    mine_builds if 'affected_builds' in job else mine)(
                        job, args.cache)
+        if outcome['status'] == 'CANDIDATES' and outcome.get('controls') == 0:
+            raise CorpusError('no unrelated control code could be collected')
     except (CorpusError, UnsupportedBinary, OSError, ValueError, KeyError,
             TypeError, subprocess.SubprocessError) as exc:
         print(f'MASK MINING FAILED: {exc}', file=sys.stderr)

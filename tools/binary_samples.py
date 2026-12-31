@@ -30,8 +30,8 @@ class SampleError(ValueError):
 
 
 def _executable_regions(path: Path) -> list[tuple[int, bytes]]:
-    # Use the same validated ELF policy as Factory: SHF_EXECINSTR sections,
-    # intersected with PF_X PT_LOAD for linked images. No second ELF parser.
+    # The Factory's view of what the native Scanner scans: executable sections
+    # of objects, PF_X PT_LOAD pages of linked images. No second ELF parser.
     from factory.elf import ELF, UnsupportedBinary
     try:
         return ELF(path).executable_ranges()

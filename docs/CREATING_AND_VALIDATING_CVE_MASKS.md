@@ -20,8 +20,10 @@ Work from the repository root on Linux, in an isolated environment. Keep
 binaries, builds and reports under `.work/`.
 
 ```bash
-python3 -m pip install -r requirements-factory.txt   # Python 3.12+
 mkdir -p .work
+python3 -m venv .work/venv                          # Python 3.12+
+. .work/venv/bin/activate
+python -m pip install -r requirements-factory.txt
 CVE=CVE-YYYY-NNNN
 ```
 
@@ -35,7 +37,9 @@ SCANNER=build/scanner/vulnimprint-scan
 You need three kinds of binaries:
 
 - **affected** — the vulnerable code, in every form you want to detect;
-- **fixed** (or **backport**) — the same component with the fix;
+- **fixed** — the same component with the fix. Label distribution backports
+  `backport`; they are checked the same way, next to at least one `fixed`
+  sample;
 - **unrelated** — other components, ideally with similar code.
 
 The more fixed and unrelated binaries you check, the more you can trust the
@@ -61,6 +65,11 @@ Paths are absolute or relative to the manifest and point to regular files. Each
 `unrelated` must be present.
 
 ### Take binaries from packages
+
+Download packages from [Debian Snapshot](https://snapshot.debian.org/) or
+[Launchpad](https://launchpad.net/ubuntu), or run Route A first and use what it
+saves in `.work/cache/`. Libraries from other source packages make good
+unrelated samples.
 
 Extract a package without installing it, one directory per package:
 
@@ -89,7 +98,10 @@ cc -fno-pie -no-pie -fno-lto .work/host.c \
 
 Add the component's link dependencies after `--no-whole-archive` if it has any.
 
-### Check whether the CVE is already covered
+### Check existing coverage
+
+This step applies when `signatures/$CVE/` already exists; for a new CVE go to
+step 2.
 
 ```bash
 python -m tools.binary_samples --cve "$CVE" \
@@ -98,7 +110,8 @@ python -m tools.binary_samples --cve "$CVE" \
 ```
 
 `results` in the report shows what each sample matched. Missed affected samples
-are the forms that need a new pattern.
+are the forms that need a new mask; the status is then `FAIL_NATIVE` with exit
+code 2.
 
 ## 2. Choose how to find masks
 
@@ -168,8 +181,10 @@ those builds as possible.
 | `optimizations` | `-O1`, `-O2`, `-O3`, `-Os` |
 | `positions` | `pic`, `pie`, `nopie` |
 
-It needs Git and Docker with BuildKit, run as a regular user. Make one image per
-compiler (add CMake or headers if your component needs them):
+The build needs Git and Docker with BuildKit, run as a regular user. The mining
+step also needs `dpkg-deb` with zstd support and HTTPS access to Debian Snapshot
+for the unrelated controls; check `control_failures` in its report. Make one
+image per compiler (add CMake or headers if your component needs them):
 
 ```bash
 for compiler in gcc-12 gcc-14 clang-16 clang-19; do
@@ -198,14 +213,15 @@ revisions should differ only by the fix.
 
 ```bash
 python -m tools.source_build --spec .work/source-spec.json \
-  --cache .work/cache --output .work/source-builds \
+  --cache .work/cache --output ".work/source-builds-$CVE" \
   --image gcc-12=vi-gcc-12 --image gcc-14=vi-gcc-14 \
   --image clang-16=vi-clang-16 --image clang-19=vi-clang-19
-python -m tools.mask_miner --source-builds .work/source-builds/manifest.json \
+python -m tools.mask_miner \
+  --source-builds ".work/source-builds-$CVE/manifest.json" \
   --source "$SOURCE" --cache .work/cache --output ".work/$CVE.miner.json"
 ```
 
-`--output` must be empty. `--repository PATH` uses a local clone instead of
+The `source_build` output directory must be empty. `--repository PATH` uses a local clone instead of
 downloading. `--source` is the distribution package name (for example
 `libpng1.6`), which keeps the component out of the unrelated controls.
 
@@ -226,7 +242,10 @@ component, write a recipe next to them:
 - `uncovered`, `missing_form` — builds still needing a pattern. Try Route B or C.
 - `control_failures` — negative controls that could not be checked.
 - `fixed_candidates` — patterns of the fixed code, for diagnostics.
-- `NONE` or `NO_FIX_DIFF` — the automatic search found no window. Use Route C.
+- `NONE` — the automatic search found no window. Use Route C.
+- `NO_FIX_DIFF` (status of a version under `seeds`) — the CVE record links no
+  GitHub commit or pull request. Give the patch in a `--job` file as
+  `"diffs": [{"url": "FIX_URL", "diff": "UNIFIED_DIFF_TEXT"}]`, or use Route C.
 
 ### Route C: find the mask by hand
 
@@ -293,8 +312,16 @@ python -m tools.manual_rules init --cve "$CVE" \
   --hex "$MASK_O2" --hex "$MASK_O3" --output ".work/$CVE"
 ```
 
-To extend an existing CVE, copy `signatures/$CVE/` to `.work/$CVE/` and append
-the new rule entries to its record, keeping existing IDs and bytes. Then:
+To extend an existing CVE, or to combine routes, copy its pack to `.work/$CVE/`
+and add each new mask to `rules` of the record, keeping existing entries:
+
+```json
+{"id": "CVE-YYYY-NNNN-manual-01", "hex": "...", "length": 40, "fixed_bytes": 36}
+```
+
+`id` is unique within the record, `length` counts all byte tokens and
+`fixed_bytes` those other than `??`. Running `init --hex` into a scratch
+directory produces these values for you. Then:
 
 ```bash
 python -m tools.manual_rules render --directory ".work/$CVE"
@@ -325,6 +352,10 @@ To screen a whole filesystem of unrelated software:
 "$SCANNER" scan --rules ".work/$CVE/rules-exec.yar" --rootfs --json \
   "$CONTROL_ROOT" > ".work/$CVE.rootfs.json"
 ```
+
+Expect `"cve_count": 0` and `"errors": 0` in the report; the exit code reports
+scan completion, not matches. One run takes up to 10000 ELF files, so scan large
+trees in parts.
 
 ## 5. Submit
 

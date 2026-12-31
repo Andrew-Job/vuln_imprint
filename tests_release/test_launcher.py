@@ -142,6 +142,16 @@ def _fake_docker(tmp_path: Path) -> Path:
     return directory
 
 
+def test_symlinked_launcher_finds_its_installation(tmp_path):
+    (tmp_path / 'tmp').mkdir()
+    launcher = _bundle(tmp_path)
+    link = tmp_path / 'vulnimprint' / '../link'
+    link.symlink_to(launcher)
+    result = _run(link, tmp_path, 'version', PATH=os.environ['PATH'])
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == 'v0.1.0\n'
+
+
 def test_scan_image_exports_scans_and_removes_the_container(tmp_path):
     (tmp_path / 'tmp').mkdir()
     launcher = _bundle(tmp_path)
@@ -158,9 +168,9 @@ def test_scan_image_exports_scans_and_removes_the_container(tmp_path):
     assert '--rootfs --json .' in result.stdout
     assert 'FILE: ./usr/lib/libdemo.so.1' in result.stdout
     calls = log.read_text().splitlines()
-    assert calls[0] == 'create --platform linux/amd64 -- example/app:1'
+    assert calls[0] == 'create --platform linux/amd64 -- example/app:1 /none'
     assert calls[1] == 'export container-1'
-    assert calls[-1] == 'rm -f container-1'
+    assert calls[-1] == 'rm -f -v container-1'
     assert list((tmp_path / 'tmp').iterdir()) == []
 
 
@@ -177,7 +187,7 @@ def test_failed_export_still_removes_the_container(tmp_path):
                   DOCKER_TAR=str(_image_tar(tmp_path)),
                   DOCKER_EXPORT_FAILS='1')
     assert result.returncode == 2 and 'cannot export' in result.stderr
-    assert log.read_text().splitlines()[-1] == 'rm -f container-1'
+    assert log.read_text().splitlines()[-1] == 'rm -f -v container-1'
     assert list((tmp_path / 'tmp').iterdir()) == []
 
 
