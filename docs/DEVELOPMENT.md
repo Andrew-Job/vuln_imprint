@@ -66,16 +66,14 @@ The native job compiles the production database and a test database only if
 test-channel records exist. Native CI scans generated ELF fixtures for every
 production pattern to verify record identifiers, offsets and executable-range
 selection. The same bytes in a non-executable section must produce no findings.
-These fixtures test matching mechanics, not CVE detection accuracy.
-The signature-source check validates the record structure and canonical YARA
-source. It does not establish machine-code anchors or sample labels. Record
-CVE-specific fix references, verified sample digests, match offsets and scope
-limits with new or modified production signatures.
+These fixtures test matching mechanics; CVE detection is validated on real
+binaries with `tools.binary_samples`. The signature-source check validates the
+record structure and canonical YARA source. Record CVE-specific fix references,
+sample digests, match offsets and covered forms with new or modified production
+signatures.
 
 Install `requirements-coverage.txt` to collect coverage locally with
-`make test-coverage`. Coverage percentages do not establish CVE accuracy.
-Tests exercise VulnImprint behavior and failure modes, not dependencies or
-GitHub workflow settings.
+`make test-coverage`.
 
 ## Signature Factory
 

@@ -19,14 +19,14 @@ source records for creating, validating and contributing detections.
 
 ## Quick start
 
-From the repository's **Releases** section, download these three assets
-for the Linux x86-64 package into the same directory:
+From the repository's **Releases** section, download these three assets of
+the Linux package into the same directory:
 
 - `vulnimprint-linux-x86_64.tar.gz`
 - `SHA256SUMS`
 - `SBOM.spdx.json`
 
-On a compatible Linux x86-64 system, verify and extract the archive, then run:
+Verify and extract the archive, then run:
 
 ```bash
 sha256sum --check SHA256SUMS
@@ -43,10 +43,18 @@ and signature database do not require a separate Factory installation.
 For scanning container images, reading reports and CI use, see the
 [Usage guide](docs/USAGE.md).
 
-The Linux Scanner supports ELF64 x86-64 (System V AMD64 ABI),
-including `ET_REL`, `ET_EXEC` and `ET_DYN`. The Linux package requires a
-compatible system runtime, including glibc and OpenSSL. See
+The package uses the system glibc and OpenSSL. See
 [Release verification](docs/RELEASE_SIGNING.md) for provenance and SBOM checks.
+
+## Platforms
+
+| Platform | Format | Status |
+|---|---|---|
+| Linux, x86-64 | ELF: object files, executables, shared libraries | Available |
+| Windows | PE | Planned |
+
+Signature records name their platform (OS, format, CPU, ABI), so new
+platforms extend the same database model.
 
 ## How VulnImprint works
 
@@ -55,13 +63,17 @@ than inferring vulnerability status from component version strings alone.
 Its results identify individual CVEs and records so that detections can be
 reviewed, reproduced and improved independently.
 
+One CVE usually has several masks, because compilers and optimization levels
+such as `-O2` and `-O3` produce different machine code. A match of any of them
+reports the CVE.
+
 - **Scanner:** examines supported executable formats and maps matches back to
   original file offsets using YARA-X rules.
 - **Signature database:** stores CVE-owned records, each with its own identity,
   platform profile and alternative machine-code patterns.
-- **Signature Factory:** supports candidate mining from affected/fixed Debian
-  and Ubuntu binary packages, containerized multi-compiler source builds,
-  disassembly, mask generation and screening on real ELF controls.
+- **Signature Factory:** mines candidates from affected/fixed Debian and
+  Ubuntu packages, builds sources across GCC and Clang at several optimization
+  levels, generates masks and screens them on real binaries.
 
 The [CVE source tree](signatures/README.md) contains the maintained records.
 The compiled database accompanying each release is the authoritative catalog

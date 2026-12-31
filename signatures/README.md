@@ -12,9 +12,9 @@ patterns. Records belong to exactly one CVE, even when patterns are identical.
 | `test` | Included | Excluded |
 | `production` | Included | Included |
 
-The channel selects which database includes a record; it does not establish
-CVE detection quality. The optional `notes` field records supported binary
-forms, fix references and sample digests. New or changed production masks
+The channel selects which database includes a record. The optional `notes`
+field records supported binary forms,
+fix references and sample digests. New or changed production masks
 require native validation on real binaries and documented evidence.
 
 For the record format and database assembly, see [Database](../docs/DATABASE.md).

@@ -16,10 +16,9 @@ for supported targets and [Database](docs/DATABASE.md) for signature records.
 - **Exercise real binaries.** Try a published Scanner package on software you
   are authorized to inspect. Report missed matches, unexpected matches or
   unclear diagnostics; provide a minimal reproducible case when possible.
-- **Extend platform coverage.** Contribute new executable-format adapters,
-  CPU architectures, ABIs and validation profiles. A new format or ABI needs
-  coordinated changes across Scanner, Factory and database validation;
-  changing record metadata alone does not enable it. See
+- **Extend platform coverage.** Windows PE is planned; help with it, or with
+  new CPU architectures and ABIs, is welcome. A new platform touches Scanner,
+  Factory and database validation; see
   [Architecture](docs/ARCHITECTURE.md).
 - **Improve implementation and documentation.** Propose focused changes to
   tests, packaging, Factory or scanner behavior.
@@ -68,14 +67,13 @@ There are exactly two database inclusion channels:
 | `test` | Included | Excluded |
 | `production` | Included | Included |
 
-The channel determines packaging, not correctness or approval status.
 
 ### Add a machine-code record
 
 Follow [Creating and validating CVE masks](docs/CREATING_AND_VALIDATING_CVE_MASKS.md).
-For Debian-packaged C libraries, `tools.mask_miner` proposes candidates from an
-affected/fixed build pair; every candidate is reviewed against the upstream
-hunk. Submit the CVE-owned `pack.json`, `rules-exec.yar` and sample evidence in your
+`tools.mask_miner` proposes candidates from affected/fixed Debian or Ubuntu
+packages or from source builds, and masks can also be picked by hand; every
+candidate is reviewed against the upstream fix. Submit the CVE-owned `pack.json`, `rules-exec.yar` and sample evidence in your
 pull request. GitHub Actions runs the project checks on the PR; the maintainer
 reviews the results before merging.
 
