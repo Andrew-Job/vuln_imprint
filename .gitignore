@@ -29,3 +29,9 @@ db/
 .DS_Store
 coverage.json
 htmlcov/
+
+# Local state of AI coding assistants
+.tclaude-docker*
+.codex/
+.chatgpt*
+.gemini/

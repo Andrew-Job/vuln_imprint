@@ -8,6 +8,10 @@ YARA-X source `rules-exec.yar` derived from the pack. One record belongs to
 exactly one CVE; patterns shared with another CVE are duplicated in a separate
 record.
 
+A record holds one or more masks in `rules`, typically one for each distinct
+compiled form (compiler, optimization level, distribution build). A match of any
+mask reports the CVE.
+
 ```json
 {
   "schema_version": 3,
@@ -43,7 +47,7 @@ Use positive patterns specific to the vulnerable operation instead. Fixed
 patterns remain useful for test-channel diagnostics and candidate review.
 Records without `fixed_rules` match on any vulnerable pattern.
 
-The example bytes are synthetic, **not** a CVE detector. Each `record_id`
+The example bytes are synthetic. Each `record_id`
 is globally unique, stable and deterministic. Its `record_sha256` covers the
 canonical content of that record independently of sibling records in the
 same CVE. Each pattern has validated syntax, length and fixed-byte metadata.
@@ -55,9 +59,7 @@ There are exactly two inclusion channels:
 | `test` | included | excluded |
 | `production` | included | included |
 
-Channel assignment makes no claim about accuracy, exploitability, compiler
-coverage or the absence of false positives. New manual records default to
-`test`. Propose CVEs without masks in GitHub issues, not the signature tree.
+New manual records default to `test`. Propose CVEs without masks in GitHub issues, not the signature tree.
 
 ## CVE catalog and release coverage
 
@@ -65,8 +67,7 @@ The maintained [CVE source tree](../signatures/README.md) is the source of
 truth for individual CVE records. Each published release carries an
 `index.json` describing the CVEs, records, channels and patterns included in
 that particular compiled database. Consult the corresponding release
-artifacts for its exact coverage rather than relying on a static count in
-this document.
+artifacts for its exact coverage.
 
 Record CVE-specific source references, binary sample digests, observed offsets
 and coverage scope for newly admitted or modified production signatures.
@@ -76,10 +77,10 @@ reproducible evidence with the pull request.
 ## Platform profiles
 
 `platform` has five dimensions: `os`, `format`, `arch`, `bits` and `abi`.
-The profile is part of each CVE record's detection scope. Extending the set of
-recognized profiles requires coordinated support in Scanner, Factory,
-source validation and native integration tests. A JSON metadata edit alone
-is insufficient. See [Architecture](ARCHITECTURE.md).
+The profile is part of each CVE record's detection scope. The current profile
+is Linux ELF x86-64; Windows PE is planned. A new profile is added together
+with its support in Scanner, Factory, source validation and integration tests.
+See [Architecture](ARCHITECTURE.md).
 
 ## Assembly
 

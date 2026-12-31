@@ -34,7 +34,7 @@ from pathlib import Path
 from factory.disasm import disassemble, normalized_windows
 from factory.elf import ELF, NoExecutableCode, UnsupportedBinary
 from factory.hashing import sha256_file
-from factory.patterns import Pattern
+from factory.patterns import Haystack, Pattern
 from factory.signature_identity import CVE_ID
 from tools.debian_corpus import (ArtifactUnavailable, CorpusError,
                                  HTTPSOnlyRedirect, Snapshot, ar_entries,
@@ -424,23 +424,57 @@ def _ranked_windows(decoded, changed, isolated, line_addresses) -> list[dict]:
 
 def _accept(ranked, limit, present_in, absent_from) -> tuple[list[dict], bool]:
     """Keep ranked windows found in every ``present_in`` region list and in no
-    ``absent_from`` one. The expensive searches run best-first and stop at
-    ``limit`` accepted windows (0 = no limit); the flag says more remained."""
+    ``absent_from`` one, in ranking order (``limit`` 0 = no limit); the flag
+    says more remained.
+
+    Every scan for an absent window reads all negative code. A window that
+    implies an absent window is absent too. Without a limit, screen shortest
+    first. Skip a negative scan only when the containing pattern fixes every
+    fixed byte of a previously excluded pattern at the corresponding offset.
+    File offsets alone do not establish containment across different streams.
+    With a limit, screen best-first and stop early.
+    """
+    # Thousands of windows are screened against the same regions.
+    present_in = [Haystack(regions) for regions in present_in]
+    absent_from = [Haystack(regions) for regions in absent_from]
+    patterns = [item.pop('_pattern') for item in ranked]
+    order = range(len(ranked))
+    if not limit:
+        order = sorted(order, key=lambda index: ranked[index]['length'])
+    absent_spans: list[tuple[int, int, Pattern]] = []
+
+    def implies_absent(pattern, start, end):
+        for low, high, excluded in absent_spans:
+            if not (start <= low and high <= end):
+                continue
+            delta = low - start
+            if all(not mask or
+                   (pattern.mask[delta + i] and pattern.data[delta + i] == byte)
+                   for i, (
+                       byte,
+                       mask) in enumerate(zip(excluded.data, excluded.mask))):
+                return True
+        return False
+
     accepted = []
-    for item in ranked:
-        pattern = item.pop('_pattern')
+    for index in order:
+        pattern, item = patterns[index], ranked[index]
         if not all(
-                pattern.search(regions, first_only=True)
-                for regions in present_in):
+                pattern.search(haystack, first_only=True)
+                for haystack in present_in):
             continue
-        if any(
-                pattern.search(regions, first_only=True)
-                for regions in absent_from):
-            continue
+        start = item['file_offset']
+        end = start + item['length']
+        if not implies_absent(pattern, start, end):
+            if any(
+                    pattern.search(haystack, first_only=True)
+                    for haystack in absent_from):
+                continue
+            absent_spans.append((start, end, pattern))
         if limit and len(accepted) >= limit:
-            return accepted, True  # a further window qualifies
-        accepted.append(item)
-    return accepted, False
+            return [ranked[i] for i in accepted], True  # one more qualifies
+        accepted.append(index)
+    return [ranked[i] for i in sorted(accepted)], False
 
 
 def mine_library(
@@ -839,14 +873,15 @@ def select_cover(
     """
     options = []
     seen = set()
+    haystacks = {name: Haystack(r) for name, r in variants.items()}
     for rank, item in enumerate(candidates):
         if item['hex'] in seen:
             continue
         seen.add(item['hex'])
         pattern = Pattern.from_hex(item['hex'])
         covers = {
-            name for name, regions in variants.items()
-            if pattern.search(regions, first_only=True)
+            name for name, haystack in haystacks.items()
+            if pattern.search(haystack, first_only=True)
         }
         if covers:
             options.append((rank, item, covers))

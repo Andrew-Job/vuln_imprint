@@ -29,13 +29,16 @@ verified release archive and separately attested release assets
 
 ## Platform model and backend contracts
 
+The available backend is Linux ELF x86-64. A Windows PE backend is planned on
+the same model.
+
 Every CVE-owned record carries `platform.os`, `platform.format`,
 `platform.arch`, `platform.bits` and `platform.abi`. Compiler/build profiles
 and signature alternatives express additional coverage dimensions. A
 platform profile is valid for scanning when the corresponding format and
 architecture support is implemented and validated across the Scanner,
-Factory and database tooling. Adding metadata alone does not add executable
-format support.
+Factory and database tooling. A new format is added together with its backend
+support.
 
 Each backend must correctly select executable ranges, preserve original file
 offsets, handle malformed inputs, validate compatible signature profiles and
@@ -55,8 +58,8 @@ The ELF implementation uses ELFIO to parse executable metadata:
 Offsets refer to the original file. Virtual addresses are reported only when
 unambiguously mapped; an `ET_REL` file offset is not a linked virtual address.
 The ELF backend reports malformed or unrecognized ELF inputs as diagnostics.
-Diagnostic `--all-sections` scans the complete validated ELF, not arbitrary
-files, and classifies findings by executable-range membership.
+Diagnostic `--all-sections` scans the complete validated ELF and classifies
+findings by executable-range membership.
 
 The JSON schema is `vulnimprint.scan.yarax.v2`. Every machine-rule finding
 identifies its CVE, independent `record_id`, pattern and file offset. The
@@ -69,8 +72,8 @@ the display-oriented `file` value. Errors and truncated results are explicit.
 A CVE owns one or more independent records, each with a canonical
 `record_sha256`, platform profile, alternative machine patterns and channel
 `test` or `production`. Reusing the same bytes for another CVE requires a
-separately owned record. Channel selection determines database inclusion,
-**not** detection confidence.
+separately owned record. The channel selects which database includes the
+record.
 
 The Factory derives candidate windows from affected/fixed binary pairs
 (`tools.mask_miner`) and screens masks on real ELF controls
@@ -82,7 +85,3 @@ Each release couples the native Scanner and a compiled production database.
 Build/test jobs and publication jobs have separate privileges; release
 publication attaches attestations to the product archive, SBOM and checksums. See [Database](DATABASE.md),
 [Development](DEVELOPMENT.md) and [Release verification](RELEASE_SIGNING.md).
-
-A machine-code match is evidence that bytes match a particular detection rule;
-it is not, by itself, proof of exploitability. A clean scan does not establish
-the absence of all CVEs or all compiled variants.
